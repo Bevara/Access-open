@@ -120,8 +120,19 @@ static char collide_data[] =
 
 
 #if SDL_VERSION_ATLEAST(2,0,0)
+/*under emscripten, SDL writes any window title, even "", into document.title*/
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+#define SDLVID_WINDOW_TITLE	NULL
+#else
+#define SDLVID_WINDOW_TITLE	""
+#endif
+
 void SDLVid_SetCaption(SDL_Window* window)
 {
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+	/*the SDL window is a canvas in someone else's page: its title is the page's*/
+	return;
+#endif
 	if (SDL_GetCurrentVideoDriver()) {
 		char szCap[1024];
 		sprintf(szCap, "SDL Video Output (%s)", SDL_GetCurrentVideoDriver());
@@ -525,7 +536,7 @@ GF_Err SDLVid_ResizeWindow(GF_VideoOutput *dr, u32 width, u32 height)
 #endif
 
 		if (!ctx->screen) {
-			if (!(ctx->screen = SDL_CreateWindow("", 0, 0, width, height, flags))) {
+			if (!(ctx->screen = SDL_CreateWindow(SDLVID_WINDOW_TITLE, 0, 0, width, height, flags))) {
 				GF_LOG(GF_LOG_ERROR, GF_LOG_MMIO, ("[SDL] Cannot create window: %s\n", SDL_GetError()));
 				gf_mx_v(ctx->evt_mx);
 				return GF_IO_ERR;
@@ -641,7 +652,7 @@ GF_Err SDLVid_ResizeWindow(GF_VideoOutput *dr, u32 width, u32 height)
 #endif
 
 		if (!ctx->screen) {
-			ctx->screen = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width, height, flags);
+			ctx->screen = SDL_CreateWindow(SDLVID_WINDOW_TITLE, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width, height, flags);
 
 			if (!ctx->screen) {
 				GF_LOG(GF_LOG_ERROR, GF_LOG_MMIO, ("[SDL] Cannot create window: %s\n", SDL_GetError()));
@@ -1695,7 +1706,7 @@ static GF_Err SDLVid_ProcessEvent(GF_VideoOutput *dr, GF_Event *evt)
 #endif
 #if SDL_VERSION_ATLEAST(2,0,0)
 	{
-#if !defined(GPAC_CONFIG_IOS)
+#if !defined(GPAC_CONFIG_IOS) && !defined(GPAC_CONFIG_EMSCRIPTEN)
 		SDLVID();
 		SDL_SetWindowTitle(ctx->screen, evt->caption.caption);
 		SDLVid_ProcessEvent(dr, NULL);
