@@ -147,10 +147,10 @@ struct __gf_download_session
 };
 
 EM_JS(int, dm_fetch_cancel, (int sess), {
-  let fetcher = libgpac._get_fetcher(sess);
+  let fetcher = Module._get_fetcher(sess);
   if (!fetcher) return -1;
   fetcher._controller.abort();
-  libgpac._del_fetcher(fetcher);
+  Module._del_fetcher(fetcher);
   return 0;
 });
 
@@ -209,23 +209,34 @@ static void gf_dm_sess_reset(GF_DownloadSession *sess)
 }
 
 
+/* The fetch registry belongs to the module instance (Module), not to the
+ * factory (libgpac). Built with MODULARIZE, the solver can run several
+ * instances in one page - one per <video progressive> tag - and they all share
+ * the same libgpac object. With the registry there, every instance looked up
+ * its fetchers by a session pointer that only means something in its own heap
+ * (and instances that allocate alike get the same pointers), and the reply and
+ * header callbacks were bound with the cwrap of whichever instance set the
+ * registry up first: one instance's response went to another's heap ("memory
+ * access out of bounds"), and the others waited on a fetcher that never moved
+ * until the idle timeout ended their session. libgpac keeps only the page-wide
+ * settings (gpac_fetch, gpac_fetch_mode, gpac_extra_headers). */
 EM_JS(int, fs_fetch_setup, (), {
 	if ((typeof libgpac.gpac_fetch == 'boolean') && !libgpac.gpac_fetch) return 2;
-	if (typeof libgpac._fetcher_set_header == 'function') return 1;
+	if (typeof Module._fetcher_set_header == 'function') return 1;
 	try {
-		libgpac._fetchers = [];
-		libgpac._get_fetcher = (sess) => {
-		  for (let i=0; i<libgpac._fetchers.length; i++) {
-			if (libgpac._fetchers[i].sess==sess) return libgpac._fetchers[i];
+		Module._fetchers = [];
+		Module._get_fetcher = (sess) => {
+		  for (let i=0; i<Module._fetchers.length; i++) {
+			if (Module._fetchers[i].sess==sess) return Module._fetchers[i];
 		  }
 		  return null;
 		};
-		libgpac._del_fetcher = (fetcher) => {
-		  let i = libgpac._fetchers.indexOf(fetcher);
-		  if (i>=0) libgpac._fetchers.splice(i, 1);
+		Module._del_fetcher = (fetcher) => {
+		  let i = Module._fetchers.indexOf(fetcher);
+		  if (i>=0) Module._fetchers.splice(i, 1);
 		};
-		libgpac._fetcher_set_header = cwrap('gf_dm_sess_push_header', null, ['number', 'string', 'string']);
-		libgpac._fetcher_set_reply = cwrap('gf_dm_sess_async_reply', null, ['number', 'number', 'string']);
+		Module._fetcher_set_header = cwrap('gf_dm_sess_push_header', null, ['number', 'string', 'string']);
+		Module._fetcher_set_reply = cwrap('gf_dm_sess_async_reply', null, ['number', 'number', 'string']);
 	} catch (e) {
 		return 0;
 	}
@@ -510,11 +521,11 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
   let url = _url ? UTF8ToString(_url) : null;
   let ret = 0; // libgpac.OK
 
-  let fetcher = libgpac._get_fetcher(sess);
+  let fetcher = Module._get_fetcher(sess);
   if (!fetcher) {
 	fetcher = {};
 	fetcher.sess = sess;
-	libgpac._fetchers.push(fetcher);
+	Module._fetchers.push(fetcher);
   }
 
   fetcher._controller = new AbortController();
@@ -557,28 +568,28 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
 
 	  let final_url = null;
 	  if (response.redirected) final_url = response.url;
-	  libgpac._fetcher_set_reply(fetcher.sess, response.status, final_url);
+	  Module._fetcher_set_reply(fetcher.sess, response.status, final_url);
 
 	  response.headers.forEach((value, key) => {
-		libgpac._fetcher_set_header(fetcher.sess, key, value);
+		Module._fetcher_set_header(fetcher.sess, key, value);
 	  });
-	  libgpac._fetcher_set_header(fetcher.sess, 0, 0);
+	  Module._fetcher_set_header(fetcher.sess, 0, 0);
 	} else {
-	  libgpac._fetcher_set_reply(fetcher.sess, response.status, null);
+	  Module._fetcher_set_reply(fetcher.sess, response.status, null);
 	  fetcher._state = 3;
 	}
   })
   .catch( (e) => {
 	  if (e.name !== 'AbortError') printErr('fetcher exception ' + e);
 	  ret = -14; // libgpac.REMOTE_SERVICE_ERROR
-	  libgpac._del_fetcher(fetcher);
+	  Module._del_fetcher(fetcher);
   });
   return ret;
 });
 
 
 EM_JS(int, dm_fetch_data, (int sess, int buffer, int buffer_size, int read_size), {
-  let f = libgpac._get_fetcher(sess);
+  let f = Module._get_fetcher(sess);
   if (!f) return -1;
   if (f._state==0) return -44;
   if (f._state==3) return -12;
@@ -618,6 +629,18 @@ EM_JS(int, dm_fetch_data, (int sess, int buffer, int buffer_size, int read_size)
   return 0;
 });
 
+
+/* The download is over on the C side - total_size bytes received - but the
+ * fetcher's reader has not said so: it only reports done on the read() after
+ * the last block, which nobody asks for once the size is reached. The solver
+ * (em_fetch_in_flight in gpac.c) counts such a fetcher as still running, sees
+ * it make no progress, and only ends the session after its 5 s stall timeout:
+ * every fetched source finished 5 s late, and in progressive mode the last
+ * segment and endOfStream waited as long. Mark it done here. */
+EM_JS(void, dm_fetch_done, (int sess), {
+  let f = Module._get_fetcher(sess);
+  if (f) f._state = 4;
+});
 
 GF_Err gf_dm_sess_fetch_data(GF_DownloadSession *sess, char *buffer, u32 buffer_size, u32 *read_size)
 {
@@ -747,6 +770,7 @@ GF_Err gf_dm_sess_fetch_data(GF_DownloadSession *sess, char *buffer, u32 buffer_
 		sess->state=2;
 		sess->last_error = GF_EOS;
 		sess->netio_status = GF_NETIO_DATA_TRANSFERED;
+		dm_fetch_done(EM_CAST_PTR sess);
 		GF_LOG(GF_LOG_INFO, GF_LOG_HTTP, ("[Downloader] Done downloading %s - rate %d bps\n", sess->req_url, sess->bps));
 		if (sess->active_cache)
 			sess->active_cache->blob.flags &= ~GF_BLOB_IN_TRANSFER;
