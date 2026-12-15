@@ -2755,9 +2755,20 @@ void gf_filter_renegotiate_output_dst(GF_FilterPid *pid, GF_Filter *filter, GF_F
 		}
 		if (pid->num_destinations==1) {
 			GF_FilterEvent evt;
+			/* initial_broadcast_play=2 marks the pair as the PLAY/STOP of a
+			 * PID being disconnected, as gf_filter_pid_init_task and
+			 * gf_filter_remove_local do. Without it a demultiplexer counts
+			 * this STOP as one of its streams stopping: when it arrives
+			 * before the other streams' PLAY - the link is resolved before
+			 * any of them plays - the demultiplexer sees its last stream stop
+			 * and forwards the STOP to the source, which aborts the download
+			 * while the other streams still need it (an Ogg whose audio
+			 * finds no encoder lost its video that way). */
 			GF_FEVT_INIT(evt, GF_FEVT_PLAY, pid);
+			evt.play.initial_broadcast_play = 2;
 			gf_filter_pid_send_event_internal(pid, &evt, GF_TRUE);
 			GF_FEVT_INIT(evt, GF_FEVT_STOP, pid);
+			evt.play.initial_broadcast_play = 2;
 			gf_filter_pid_send_event_internal(pid, &evt, GF_TRUE);
 		}
 		if (dst_pidi) {

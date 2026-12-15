@@ -8980,7 +8980,16 @@ void gf_filter_pid_remove(GF_FilterPid *pid)
 	GF_LOG(GF_LOG_INFO, GF_LOG_FILTER, ("Filter %s removed output PID %s\n", pid->filter->name, pid->pid->name));
 
 	pid->removed = GF_TRUE;
-	if (pid->filter->marked_for_removal || (pid->has_seen_eos && !pid->nb_buffer_unit)) {
+	/* A PID with no destination has nobody to receive the removal packet
+	 * below: gf_filter_pck_send() delivers it to no one, so the
+	 * remove_tasks and pid_rem_packet_pending counters it raises are never
+	 * lowered again. A leaked remove_tasks keeps a non-blocking session
+	 * (emscripten, main thread) from ever handing control back to the
+	 * browser, and freezes the page. This happens when a link fails and the
+	 * encoder loaded for it removes its never-connected output, e.g. an
+	 * audio "c=aac" request a browser's WebCodecs cannot encode. There is
+	 * nothing to disconnect, so take the direct path. */
+	if (pid->filter->marked_for_removal || !pid->num_destinations || (pid->has_seen_eos && !pid->nb_buffer_unit)) {
 		u32 i;
 		for (i=0; i<pid->num_destinations; i++) {
 			GF_FilterPidInst *pidi = gf_list_get(pid->destinations, i);
