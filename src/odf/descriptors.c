@@ -2892,6 +2892,7 @@ char* gf_odf_preselection_obtain_str(GF_BitStream *bs, u32 size)
     return ptr;
 }
 
+#ifndef GPAC_DISABLE_ISOM
 GF_EXPORT
 GF_Err gf_odf_preselection_cfg_parse_bs(GF_BitStream *bs, GF_List *cfg_list)
 {
@@ -3132,6 +3133,29 @@ GF_Err gf_odf_preselection_cfg_write(GF_List *cfg_list, GF_BitStream *bs)
 
 	return e;
 }
+
+#else
+
+//the configuration is a serialized prsl box: nothing to read or write it with when ISOBMFF is disabled
+GF_EXPORT
+GF_Err gf_odf_preselection_cfg_parse_bs(GF_BitStream *bs, GF_List *cfg_list)
+{
+	return GF_NOT_SUPPORTED;
+}
+
+GF_EXPORT
+GF_Err gf_odf_preselection_cfg_parse(u8 *data, u32 data_len, GF_List *cfg_list)
+{
+	return GF_NOT_SUPPORTED;
+}
+
+GF_EXPORT
+GF_Err gf_odf_preselection_cfg_write(GF_List *cfg_list, GF_BitStream *bs)
+{
+	return GF_NOT_SUPPORTED;
+}
+
+#endif //GPAC_DISABLE_ISOM
 
 GF_EXPORT
 GF_Err gf_odf_preselection_cfg_del(GF_List *cfg_list)
