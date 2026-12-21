@@ -62,7 +62,7 @@ typedef struct
 {
 	//opts
 	char *src;
-	u32 firstport, ttl, satip_port;
+	u32 firstport, ttl, satip_port, idelay;
 	const char *ifce, *force_mcast, *user_agent, *languages;
 	Bool use_client_ports;
 	u32 bandwidth, reorder_len, reorder_delay, nat_keepalive, block_size;
@@ -80,6 +80,7 @@ typedef struct
 
 	GF_Filter *filter;
 
+	u32 start_time;
 	/*the service we're responsible for*/
 	GF_FilterPid *ipid;
 	u32 sdp_url_crc;
@@ -176,6 +177,8 @@ struct _rtsp_session
 GF_RTPInRTSP *rtpin_rtsp_new(GF_RTPIn *rtp, char *session_control);
 /*disconnects and destroy RTSP session handler - if immediate_shutdown do not wait for response*/
 void rtpin_rtsp_del(GF_RTPInRTSP *sess);
+/*sets the header strings to NULL in command, used for queued commands before free*/
+void rtpin_rtsp_com_clear_static(GF_RTSPCommand *com);
 /*check session by control string*/
 GF_RTPInRTSP *rtpin_rtsp_check(GF_RTPIn *rtp, char *control);
 

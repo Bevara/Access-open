@@ -31,6 +31,8 @@
 void jsfs_on_filter_pid_reconfig(GF_Filter *new_filter);
 #endif
 static void free_evt(GF_FilterEvent *evt);
+void task_canceled(GF_FSTask *task);
+static void gf_filter_pid_inst_swap_delete_task(GF_FSTask *task);
 
 static void pcki_del(GF_FilterPacketInstance *pcki)
 {
@@ -104,6 +106,17 @@ void gf_filter_pid_inst_del(GF_FilterPidInst *pidinst)
 
 void gf_filter_pid_inst_check_delete(GF_FilterPidInst *pidinst)
 {
+	if (pidinst->filter) {
+		u32 i, count;
+		gf_mx_p(pidinst->filter->tasks_mx);
+		count = gf_fq_count(pidinst->filter->tasks);
+		for (i=0; i<count; i++) {
+			GF_FSTask *task = gf_fq_get(pidinst->filter->tasks, i);
+			if ((task->run_task == gf_filter_pid_inst_swap_delete_task) && (task->udta == pidinst))
+				task->run_task = task_canceled;
+		}
+		gf_mx_v(pidinst->filter->tasks_mx);
+	}
 	//we posted a configure_task_discard on this PID, mark as "to be destroyed" and let thet task destroy the pid
 	if (pidinst->discard_inputs==GF_PIDI_DISCARD_RCFG) {
 		pidinst->discard_inputs = GF_PIDI_DISCARD_RCFG_DELETE;
@@ -424,7 +437,7 @@ static void gf_filter_pid_inst_delete_task(GF_FSTask *task)
 	//we still have packets out there!
 	if (pidinst->pid->nb_shared_packets_out) {
 		//special case for disconnect of fanouts, destroy even if shared packets out
-		if (!pid->num_destinations || ((pid->num_destinations>=1) && (gf_list_find(pid->destinations, pidinst)>=0))) {
+		if ((!pid->num_destinations && pidinst->filter) || ((pid->num_destinations>=1) && (gf_list_find(pid->destinations, pidinst)>=0))) {
 			TASK_REQUEUE(task)
 			return;
 		}
@@ -735,7 +748,14 @@ static void gf_filter_pid_inst_swap(GF_Filter *filter, GF_FilterPidInst *dst)
 		} else {
 			GF_Filter *src_filter = src->filter;
 			gf_assert(!src->filter->sticky);
-			gf_assert(src->filter->num_input_pids==1);
+			//swapping out a pid instance tears down the source filter, which is only valid for single-input filters;
+			//for multi-input filters (e.g. a muxer with several tracks) keep the current connection instead
+			if (src_filter->num_input_pids != 1) {
+				GF_LOG(GF_LOG_WARNING, GF_LOG_FILTER, ("Filter %s: cannot swap PID instance of %s, source filter %s has %d input pids, keeping current connection\n", filter->name, src->pid->name, src_filter->name, src_filter->num_input_pids));
+				filter->swap_pidinst_dst = NULL;
+				filter->swap_pidinst_src = NULL;
+				return;
+			}
 
 			gf_mx_p(src_filter->tasks_mx);
 			gf_list_del_item(src_filter->input_pids, src);
@@ -6143,7 +6163,7 @@ GF_FilterPid *gf_filter_pid_new(GF_Filter *filter)
 	return pid;
 }
 
-GF_NOT_EXPORTED void gf_filter_pid_del(GF_FilterPid *pid)
+void gf_filter_pid_del(GF_FilterPid *pid)
 {
 	GF_LOG(GF_LOG_INFO, GF_LOG_FILTER, ("Filter %s pid %s destruction (%p)\n", pid->filter->name, pid->name, pid));
 	while (gf_list_count(pid->destinations)) {
@@ -8379,6 +8399,7 @@ void gf_filter_pid_send_event_downstream(GF_FSTask *task)
 		}
 		for (i=0; i<pid->num_destinations && do_reset; i++) {
 			GF_FilterPidInst *pidi = gf_list_get(pid->destinations, i);
+			if (!pidi || !pidi->filter) continue;
 			pidi->last_clock_type = 0;
 
 			if (!pidi->discard_packets) {
@@ -10365,7 +10386,7 @@ void gf_filter_pid_send_flush(GF_FilterPid *pid)
 	pid->eos_keepalive = GF_TRUE;
 }
 
-GF_NOT_EXPORTED void gf_filter_pid_force_single_link(GF_FilterPid *pid)
+void gf_filter_pid_force_single_link(GF_FilterPid *pid)
 {
 	if (!pid) return;
 	if (PID_IS_INPUT(pid)) {
@@ -10374,7 +10395,7 @@ GF_NOT_EXPORTED void gf_filter_pid_force_single_link(GF_FilterPid *pid)
 	}
 	pid->link_flags |= PID_FORCE_SINGLE;
 }
-GF_NOT_EXPORTED void gf_filter_pid_disable_clone(GF_FilterPid *pid)
+void gf_filter_pid_disable_clone(GF_FilterPid *pid)
 {
 	if (!pid) return;
 	if (PID_IS_INPUT(pid)) {

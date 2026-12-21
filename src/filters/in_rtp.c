@@ -435,7 +435,7 @@ static void rtpin_rtsp_flush(GF_RTPInRTSP *session, Bool reset_only)
 
 		if (reset_only) {
 			GF_RTSPCommand *com = gf_list_pop_back(session->rtsp_commands);
-			com->Session = NULL;
+			rtpin_rtsp_com_clear_static(com);
 			gf_rtsp_command_del(com);
 			session->flags &= ~RTSP_WAIT_REPLY;
 		} else {
@@ -455,6 +455,14 @@ static GF_Err rtpin_process(GF_Filter *filter)
 		GF_Err e = ctx->notif_error;
 		ctx->notif_error = GF_OK;
 		return e;
+	}
+	if (ctx->start_time) {
+		u32 diff = gf_sys_clock() - ctx->start_time;
+		if (diff < ctx->idelay) {
+			gf_filter_ask_rt_reschedule(filter, 1000*diff);
+			return GF_OK;
+		}
+		ctx->start_time=0;
 	}
 
 	if (ctx->ipid) {
@@ -503,7 +511,8 @@ static GF_Err rtpin_process(GF_Filter *filter)
 				}
 			}
 
-			if (e==GF_IP_CONNECTION_FAILURE) {
+			//connection failed or server certificate rejected
+			if ((e==GF_IP_CONNECTION_FAILURE) || (e==GF_AUTHENTICATION_FAILURE)) {
 				gf_filter_setup_failure(filter, e);
 				gf_rtsp_session_del(ctx->session->session);
 				ctx->session->session = NULL;
@@ -683,8 +692,20 @@ static GF_Err rtpin_process(GF_Filter *filter)
 		ctx->eos_probe_start = 0;
 	}
 
-	//we wait max udp_timeout ms to detect eos
-	if (ctx->eos_probe_start && (gf_sys_clock() - ctx->eos_probe_start > ctx->udp_timeout) ) {
+	//if all streams are already flagged EOS, we got an explicit notif of eos, skip the silence detection wait
+	Bool all_notified = GF_FALSE;
+	if (ctx->eos_probe_start && gf_list_count(ctx->streams)) {
+		all_notified = GF_TRUE;
+		i=0;
+		while ((stream = (GF_RTPInStream *)gf_list_enum(ctx->streams, &i))) {
+			if (! (stream->flags & RTP_EOS)) {
+				all_notified = GF_FALSE;
+				break;
+			}
+		}
+	}
+	//wait max udp_timeout ms to detect eos, reduced to 100ms if all streams are EOS
+	if (ctx->eos_probe_start && (gf_sys_clock() - ctx->eos_probe_start > (all_notified ? 100 : ctx->udp_timeout)) ) {
 		u32 nb_eos=0;
 		i=0;
 		while ((stream = (GF_RTPInStream *)gf_list_enum(ctx->streams, &i))) {
@@ -794,6 +815,10 @@ static GF_Err rtpin_initialize(GF_Filter *filter)
 	ctx->sockgroup = gf_sk_group_new();
 	//prevent blocking so that we are always called even if output is full
 	gf_filter_prevent_blocking(filter, GF_TRUE);
+
+	if (ctx->idelay) {
+		ctx->start_time = gf_sys_clock();
+	}
 
 	//sdp mode, we will have a configure_pid
 	if (!ctx->src) return GF_OK;
@@ -974,6 +999,7 @@ static const GF_FilterArgs RTPInArgs[] =
 	{ OFFS(forceagg), "force RTSP control aggregation (patch for buggy servers)", GF_PROP_BOOL, "false", NULL, GF_FS_ARG_HINT_EXPERT},
 	{ OFFS(ssm), "list of IP to include for source-specific multicast", GF_PROP_STRING_LIST, NULL, NULL, GF_FS_ARG_HINT_EXPERT},
 	{ OFFS(ssmx), "list of IP to exclude for source-specific multicast", GF_PROP_STRING_LIST, NULL, NULL, GF_FS_ARG_HINT_EXPERT},
+	{ OFFS(idelay), "delay first request by the given number of ms", GF_PROP_UINT, "0", NULL, GF_FS_ARG_HINT_EXPERT},
 	{0}
 };
 

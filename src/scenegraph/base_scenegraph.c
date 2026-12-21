@@ -557,11 +557,14 @@ restart:
 		/*this will unregister the proto from the graph, so don't delete the chain entry*/
 		gf_sg_proto_del(p);
 	}
-	/*destroy all unregistered proto*/
+	/*unregistered protos are owned by the commands that declared them (new_proto_list);
+	  gf_sg_command_del frees them.  Detach both parent links so later PROTO teardown knows
+	  that the graph is already gone, then drop the non-owning references from the list.*/
 	while (gf_list_count(sg->unregistered_protos)) {
 		GF_Proto *p = (GF_Proto *)gf_list_get(sg->unregistered_protos, 0);
-		/*this will unregister the proto from the graph, so don't delete the chain entry*/
-		gf_sg_proto_del(p);
+		p->parent_graph = NULL;
+		if (p->sub_graph) p->sub_graph->parent_scene = NULL;
+		gf_list_rem(sg->unregistered_protos, 0);
 	}
 
 	/*last destroy all routes*/
@@ -1341,7 +1344,7 @@ GF_Node *gf_sg_new_base_node()
 GF_EXPORT
 u32 gf_node_get_tag(GF_Node*p)
 {
-	if (!p) return (u32)-1;
+	if (!p || ((size_t) p & (sizeof(void *) - 1))) return (u32)-1;
 	return p->sgprivate->tag;
 }
 GF_EXPORT
@@ -1349,8 +1352,8 @@ u32 gf_node_get_id(GF_Node*p)
 {
 	NodeIDedItem *reg_node;
 	GF_SceneGraph *sg;
-	gf_assert(p);
-	if (!(p->sgprivate->flags & GF_NODE_IS_DEF)) return 0;
+	if (!p || !(p->sgprivate->flags & GF_NODE_IS_DEF))
+    return 0;
 	sg = p->sgprivate->scenegraph;
 #ifndef GPAC_DISABLE_VRML
 	/*if this is a proto, look in parent graph*/
@@ -2321,7 +2324,7 @@ static u32 gf_node_activate_ex(GF_Node *node, u32 depth)
 			SVGTimedAnimBaseElement *timed = (SVGTimedAnimBaseElement*)node;
 			gf_list_add(node->sgprivate->scenegraph->smil_timed_elements, timed->timingp->runtime);
 			node->sgprivate->flags &= ~GF_NODE_IS_DEACTIVATED;
-			if (timed->timingp->runtime->evaluate) {
+			if (timed->timingp && timed->timingp->runtime->evaluate) {
 				timed->timingp->runtime->evaluate(timed->timingp->runtime, 0, SMIL_TIMING_EVAL_ACTIVATE);
 			}
 		}
@@ -2528,6 +2531,7 @@ GF_Err gf_node_replace_child(GF_Node *node, GF_ChildNodeItem **container, s32 po
 		}
 		break;
 	}
+	if (!child->node) return GF_BAD_PARAM;
 #ifndef GPAC_DISABLE_VRML
 	tag = child->node->sgprivate->tag;
 #endif

@@ -791,11 +791,27 @@ static GF_Config *create_default_config(char *file_path, const char *profile)
 		}
 		GF_LOG(GF_LOG_INFO, GF_LOG_CORE, ("Trying to create config file: %s\n", szPath ));
 
+#if defined(GPAC_CONFIG_EMSCRIPTEN) || defined(_WIN32_WCE)
+		/* no atomic rename onto an existing file here, so keep the plain create */
 		f = gf_fopen(szPath, "wt");
 		if (!f) return NULL;
 		gf_fclose(f);
-
 		cfg = gf_cfg_new(NULL, szPath);
+#else
+		/* Probe the directory through a temp file rather than opening the config with "wt" which would truncate it */
+		char szTmp[GF_MAX_PATH + 16];
+		snprintf(szTmp, sizeof(szTmp), "%s.tmp-%u", szPath, gf_sys_get_process_id());
+		f = gf_fopen(szTmp, "wt");
+		if (!f) return NULL;
+		gf_fclose(f);
+		gf_file_delete(szTmp);
+
+		cfg = gf_cfg_new(NULL, NULL);
+		if (cfg) {
+			GF_Err gf_cfg_set_filename(GF_Config *iniFile, const char * fileName);
+			gf_cfg_set_filename(cfg, szPath);
+		}
+#endif
 	}
 
 	if (!cfg) return NULL;
@@ -1504,7 +1520,9 @@ GF_GPACArg GPAC_Args[] = {
  GF_DEF_ARG("mod-reload", NULL, "unload / reload module shared libs when no longer used", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
  GF_DEF_ARG("for-test", NULL, "disable all creation/modification dates and GPAC versions in files", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
  GF_DEF_ARG("old-arch", NULL, "enable compatibility with pre-filters versions of GPAC", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
- GF_DEF_ARG("ntp-shift", NULL, "shift NTP clock by given amount in seconds", NULL, NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
+ GF_DEF_ARG("ntp-shift", NULL, "shift NTP and UTC clocks by given amount, in seconds (fraction accepted, negative values allowed)", NULL, NULL, GF_ARG_CUSTOM, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
+ GF_DEF_ARG("clock-speed", NULL, "scale the GPAC clock (time since startup and sleeps) using given fraction, 1 being real time", "1", NULL, GF_ARG_CUSTOM, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
+ GF_DEF_ARG("scale-wallclock", NULL, "scale the NTP and UTC clocks by -clock-speed", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_CORE),
  GF_DEF_ARG("devclass", NULL, "set device class\n"
  "- ios: iOS-based mobile device\n"
  "- android: Android-based mobile device\n"
@@ -1566,7 +1584,7 @@ GF_GPACArg GPAC_Args[] = {
  GF_DEF_ARG("tcp-timeout", NULL, "time in milliseconds to wait for HTTP/RTSP connect before error", "5000", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
  GF_DEF_ARG("req-timeout", NULL, "time in milliseconds to wait on HTTP/RTSP request before error (0 disables timeout)", "10000", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
  GF_DEF_ARG("no-timeout", NULL, "ignore HTTP 1.1 timeout in keep-alive", "false", NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
- GF_DEF_ARG("broken-cert", NULL, "enable accepting broken SSL certificates", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
+ GF_DEF_ARG("broken-cert", NULL, "enable accepting broken SSL certificates (untrusted, expired, or not issued for the server name)", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
  GF_DEF_ARG("ca-bundle", NULL, "path to a custom CA certificates bundle file", NULL, NULL, GF_ARG_STRING, GF_ARG_HINT_EXPERT | GF_ARG_SUBSYS_HTTP),
  GF_DEF_ARG("user-agent", "ua", "set user agent name for HTTP/RTSP", NULL, NULL, GF_ARG_STRING, GF_ARG_HINT_ADVANCED|GF_ARG_SUBSYS_HTTP),
  GF_DEF_ARG("user-profileid", NULL, "set user profile ID (through **X-UserProfileID** entity header) in HTTP requests", NULL, NULL, GF_ARG_STRING, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
@@ -1594,9 +1612,16 @@ GF_GPACArg GPAC_Args[] = {
 		"cubic", "cubic|bbr|reno", GF_ARG_STRING, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 	GF_DEF_ARG("h3-mwnd", NULL, "set QUIC/HTTP3 maximum window size (cf `ngtcp2_settings.max_window`)", "0", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 	GF_DEF_ARG("h3-st-mwnd", NULL, "set QUIC/HTTP3 maximum stream window size (cf `ngtcp2_settings.max_stream`)", "0", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
+#elif defined(GPAC_HAS_PICOQUIC)
+	GF_DEF_ARG("h3-algo", NULL, "congestion control algorithm for QUIC (default is Picoquic's default, currently NewReno)\n"
+			"- cubic: CUBIC\n"
+			"- bbr: BBR (version may differ from ngtcp2)\n"
+			"- reno: NewReno",
+		NULL, "cubic|bbr|reno", GF_ARG_STRING, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
+	GF_DEF_ARG("h3-qlog", NULL, "write Picoquic qlogs to an existing directory (up to 32 simultaneous connections; file creation failures may be silent)", NULL, NULL, GF_ARG_STRING, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 #endif
 
-#if defined(GPAC_HAS_NGTCP2) || defined(GPAC_HAS_HTTP2)
+#if defined(GPAC_HAS_NGTCP2) || defined(GPAC_HAS_PICOQUIC) || defined(GPAC_HAS_HTTP2)
 	GF_DEF_ARG("hx-max-st", NULL, "set maximum number of HTTP2 or QUIC/HTTP3 concurrent streams", "100", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 	GF_DEF_ARG("hx-iwnd", NULL, "set initial HTTP2 or QUIC/HTTP3 connection window size", "64m", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 	GF_DEF_ARG("hx-st-iwnd", NULL, "set initial HTTP2 or QUIC/HTTP3 stream window size", "32m", NULL, GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
@@ -1606,7 +1631,7 @@ GF_GPACArg GPAC_Args[] = {
  GF_DEF_ARG("curl", NULL, "use CURL instead of GPAC HTTP stack", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 #endif
 
-#if defined(GPAC_HAS_NGTCP2) || defined(GPAC_HAS_CURL)
+#if defined(GPAC_HAS_NGTCP2) || defined(GPAC_HAS_PICOQUIC) || defined(GPAC_HAS_CURL)
  GF_DEF_ARG("h3", NULL, "set HTTP/3 mode\n"
 			"- no: disable HTTP/3\n"
 			"- first: force trying first with HTTP/3\n"
@@ -1614,8 +1639,8 @@ GF_GPACArg GPAC_Args[] = {
 			"- only: only use HTTP/3", "auto", "no|first|auto|only", GF_ARG_INT, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 #endif
 
-#ifdef GPAC_HAS_NGTCP2
- GF_DEF_ARG("h3-trace", NULL, "trace QUIC and HTTP3", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
+#if defined(GPAC_HAS_NGTCP2) || defined(GPAC_HAS_PICOQUIC)
+ GF_DEF_ARG("h3-trace", NULL, "trace QUIC and HTTP3 to stderr (Picoquic traces QUIC)", NULL, NULL, GF_ARG_BOOL, GF_ARG_HINT_EXPERT|GF_ARG_SUBSYS_HTTP),
 #endif
 
 

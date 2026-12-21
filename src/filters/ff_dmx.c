@@ -1508,8 +1508,12 @@ static GF_Err ffdmx_initialize(GF_Filter *filter)
 
 	if (ctx->proto) {
 		//special mode: open protocol and bypass demuxer
+		//pass the filter args to the protocol
 		AVDictionary *opts = NULL;
-		int ret = avio_open2(&ctx->avio_ctx, ctx->src, AVIO_FLAG_READ|AVIO_FLAG_NONBLOCK|AVIO_FLAG_DIRECT, NULL, &opts);
+		int ret;
+		av_dict_copy(&opts, ctx->options, 0);
+		ret = avio_open2(&ctx->avio_ctx, ctx->src, AVIO_FLAG_READ|AVIO_FLAG_NONBLOCK|AVIO_FLAG_DIRECT, NULL, &opts);
+		//options left in opts were meant for the demuxer, not for the protocol
 		av_dict_free(&opts);
 		if (ret < 0) {
 			GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[FFMux] Failed to open protocol URL %s, cannot run\n", ctx->src));
@@ -2413,7 +2417,7 @@ const int FFAVIN_STATIC_ARGS = (sizeof (FFAVInArgs) / sizeof (GF_FilterArgs)) - 
 #endif
 
 #ifdef FF_PROBE_DEVICES
-char *dev_desc = NULL;
+static char *dev_desc = NULL;
 
 static void ffavin_enum_devices(const char *dev_name, Bool is_audio)
 {
@@ -2539,6 +2543,7 @@ const GF_FilterRegister *ffavin_register(GF_FilterSession *session)
 		gf_dynstrcat(&out_doc, FFAVInRegister.help, NULL);
 		gf_dynstrcat(&out_doc, dev_desc, "\n");
 		gf_free(dev_desc);
+		dev_desc = NULL;
 		res_reg->help = out_doc;
 		ffmpeg_register_set_dyn_help(res_reg);
 	}

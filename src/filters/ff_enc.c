@@ -568,10 +568,10 @@ static GF_Err ffenc_process_video(GF_Filter *filter, struct _gf_ffenc_ctx *ctx)
 			ctx->nb_forced=1;
 		} else {
 			u64 ts_diff = cts - ctx->orig_ts;
-			if (ts_diff * ctx->fintra.den >= ctx->nb_forced * ctx->fintra.num * ctx->timescale) {
+			if (ts_diff * ctx->fintra.den >= (u64) ctx->nb_forced * ctx->fintra.num * ctx->timescale) {
 				force_intra = 1;
 				ctx->nb_forced++;
-				GF_LOG(GF_LOG_INFO, GF_LOG_CODEC, ("[FFEnc] Forcing IDR at frame %d (CTS %d / %d)\n", ctx->nb_frames_in, cts, ctx->timescale));
+				GF_LOG(GF_LOG_INFO, GF_LOG_CODEC, ("[FFEnc] Forcing IDR at frame %d (CTS "LLU" / %u)\n", ctx->nb_frames_in, cts, ctx->timescale));
 			}
 		}
 	}
@@ -2163,7 +2163,12 @@ static GF_Err ffenc_configure_pid_ex(GF_Filter *filter, GF_FilterPid *pid, Bool 
 
 	ffmpeg_set_enc_dec_flags(ctx->options, ctx->encoder);
 
-	if (ctx->all_intra) ctx->encoder->gop_size = 0;
+	if (ctx->all_intra) {
+		ctx->encoder->gop_size = 0;
+		//if no gop size no bitrate no QP and gop_size is too small, libaom-av1 just crashes when requesting I only ..
+		if (codec && !strcmp(codec->name, "libaom-av1"))
+			ctx->encoder->gop_size = 25;
+	}
 	else if (ctx->gop_size) ctx->encoder->gop_size = ctx->gop_size;
 
 	//by default let libavcodec decide - if single thread is required, let the user define -threads option
