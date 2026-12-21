@@ -616,7 +616,7 @@ void compute_sphere(Fixed radius, SFVec3f *coords, SFVec2f *texcoords, u32 num_s
 			if (radius>0) {
 				if (!sphere_angles){
 					texcoords[i * num_steps + j].x = FIX_ONE - j*FIX_ONE/num_steps;
-					texcoords[i * num_steps + j].y = i*FIX_ONE/num_steps;
+					texcoords[i * num_steps + j].y = i*FIX_ONE/(num_steps-1);
 				}else{
 					texcoords[i * num_steps + j].x = j*FIX_ONE/(num_steps-1);
 					texcoords[i * num_steps + j].y = FIX_ONE - i*FIX_ONE/(num_steps-1);
@@ -625,7 +625,7 @@ void compute_sphere(Fixed radius, SFVec3f *coords, SFVec2f *texcoords, u32 num_s
 			}else {
 				if (!sphere_angles){
 					texcoords[i * num_steps + j].x = j*FIX_ONE/(num_steps);
-					texcoords[i * num_steps + j].y = FIX_ONE - i*FIX_ONE/(num_steps);
+					texcoords[i * num_steps + j].y = FIX_ONE - i*FIX_ONE/(num_steps-1);
 				}else{
 					texcoords[i * num_steps + j].x = j*FIX_ONE/(num_steps-1);
 					texcoords[i * num_steps + j].y = FIX_ONE - i*FIX_ONE/(num_steps-1);
@@ -820,6 +820,155 @@ void mesh_new_spherical_srd(GF_Mesh *mesh, Fixed radius, const GF_PropertyValue 
 	}
 	mesh_update_bounds(mesh);
 }
+
+/*
+	OMAF (ISO/IEC 23090-2) picture: a sphere or cube cut in regions, each of them moved, scaled, turned
+	or mirrored in the decoded picture. The property is set by the ISOBMFF demultiplexer:
+		header: 1 (version), projection (0 equirectangular, 1 cube), projected width and height, packed
+			width and height, yaw, pitch and roll (degrees, signed 16.16)
+		region: x, y, w, h in the projected picture, x, y, w, h in the packed one, transform type,
+			1 if the region has guard bands
+*/
+#define OMAF_HDR	9
+#define OMAF_REG	10
+
+/*sample location in the projected picture to direction, X to the front, Y to the left, Z up, on the
+unit sphere for an equirectangular picture and on the unit cube otherwise. For a cube, face is the one
+the location belongs to, as its edges belong to two*/
+static void omaf_get_direction(u32 projection, Double u, Double v, s32 face, Double d[3])
+{
+	if (!projection) {
+		Double az = GF_PI * (1 - 2*u);
+		Double el = GF_PI * (0.5 - v);
+		d[0] = cos(el) * cos(az);
+		d[1] = cos(el) * sin(az);
+		d[2] = sin(el);
+		return;
+	}
+	Double h = 1 - 2 * (u*3 - (face % 3));
+	Double t = 1 - 2 * (v*2 - (face / 3));
+	switch (face) {
+	case 0: d[0] = -h; d[1] = 1; d[2] = t; break;	//left
+	case 1: d[0] = 1; d[1] = h; d[2] = t; break;	//front
+	case 2: d[0] = h; d[1] = -1; d[2] = t; break;	//right
+	case 3: d[0] = h; d[1] = -t; d[2] = -1; break;	//bottom
+	case 4: d[0] = -1; d[1] = -t; d[2] = -h; break;	//back
+	default: d[0] = -h; d[1] = -t; d[2] = 1; break;	//top
+	}
+}
+
+/*location in the projected region to location in the packed region, both from 0 to 1, y down*/
+static void omaf_get_packed(u32 transform, Double x, Double y, Double *px, Double *py)
+{
+	switch (transform) {
+	case 1: *px = 1-x; *py = y; break;	//mirrored
+	case 2: *px = 1-x; *py = 1-y; break;	//turned by 180
+	case 3: *px = x; *py = 1-y; break;	//both
+	case 4: *px = y; *py = x; break;	//mirrored, then turned by 90
+	case 5: *px = 1-y; *py = x; break;	//turned by 90, anticlockwise
+	case 6: *px = 1-y; *py = 1-x; break;	//mirrored, then turned by 270
+	case 7: *px = y; *py = 1-x; break;	//turned by 270
+	default: *px = x; *py = y; break;
+	}
+}
+
+Bool mesh_new_omaf(GF_Mesh *mesh, Fixed radius, const GF_PropertyValue *regions)
+{
+	u32 i, nb_items, *vals;
+	Double m[3][3], rad = FIX2FLT(radius);
+
+	mesh_reset(mesh);
+	if (!regions || (regions->type != GF_PROP_UINT_LIST) || (regions->value.uint_list.nb_items < OMAF_HDR)) return GF_FALSE;
+	vals = regions->value.uint_list.vals;
+	nb_items = (regions->value.uint_list.nb_items - OMAF_HDR) / OMAF_REG;
+	if ((vals[0] != 1) || !vals[2] || !vals[3] || !vals[4] || !vals[5]) return GF_FALSE;
+	if (rad<0) rad = -rad;
+
+	/*from the axes of the coded sphere to those of the scene: roll about X, then pitch about Y, then yaw
+	about Z, all about fixed axes*/
+	{
+		Double y = (s32) vals[6] / 65536.0 * GF_PI / 180, p = (s32) vals[7] / 65536.0 * GF_PI / 180, r = (s32) vals[8] / 65536.0 * GF_PI / 180;
+		Double cy = cos(y), sy = sin(y), cp = cos(p), sp = sin(p), cr = cos(r), sr = sin(r);
+		m[0][0] = cy*cp; m[0][1] = cy*sp*sr - sy*cr; m[0][2] = cy*sp*cr + sy*sr;
+		m[1][0] = sy*cp; m[1][1] = sy*sp*sr + cy*cr; m[1][2] = sy*sp*cr - cy*sr;
+		m[2][0] = -sp; m[2][1] = cp*sr; m[2][2] = cp*cr;
+	}
+
+	for (i=0; i<nb_items; i++) {
+		u32 *r = &vals[OMAF_HDR + OMAF_REG*i];
+		Double x0 = (Double) r[0] / vals[2], x1 = x0 + (Double) r[2] / vals[2];
+		Double y0 = (Double) r[1] / vals[3], y1 = y0 + (Double) r[3] / vals[3];
+		//without guard bands, stay one sample inside (half of one in the chroma planes): the neighbour in the
+		//picture may be anything
+		Double inset = r[9] ? 0 : 1;
+		s32 face;
+
+		for (face = 0; face < (vals[1] ? 6 : 1); face++) {
+			Double cx0 = x0, cx1 = x1, cy0 = y0, cy1 = y1;
+			u32 j, k, nb_h, nb_v, first;
+			if (vals[1]) {
+				//the part of the region that is on this face, flat: one quad is exact
+				Double fx = (face % 3) / 3.0, fy = (face / 3) / 2.0;
+				if (cx0 < fx) cx0 = fx;
+				if (cx1 > fx + 1/3.0) cx1 = fx + 1/3.0;
+				if (cy0 < fy) cy0 = fy;
+				if (cy1 > fy + 0.5) cy1 = fy + 0.5;
+				if ((cx1 - cx0 < 1e-6) || (cy1 - cy0 < 1e-6)) continue;
+				nb_h = nb_v = 1;
+			} else {
+				//3 degrees per step
+				nb_h = (u32) ceil((cx1 - cx0) * 120);
+				nb_v = (u32) ceil((cy1 - cy0) * 60);
+				if (!nb_h) nb_h = 1;
+				if (!nb_v) nb_v = 1;
+			}
+			first = mesh->v_count;
+			for (j=0; j<=nb_v; j++) {
+				for (k=0; k<=nb_h; k++) {
+					Double d[3], e[3], px, py, rx, ry;
+					Double u = cx0 + k * (cx1 - cx0) / nb_h;
+					Double v = cy0 + j * (cy1 - cy0) / nb_v;
+					omaf_get_direction(vals[1], u, v, face, d);
+					e[0] = m[0][0]*d[0] + m[0][1]*d[1] + m[0][2]*d[2];
+					e[1] = m[1][0]*d[0] + m[1][1]*d[1] + m[1][2]*d[2];
+					e[2] = m[2][0]*d[0] + m[2][1]*d[1] + m[2][2]*d[2];
+
+					omaf_get_packed(r[8], (u - x0) / (x1 - x0), (v - y0) / (y1 - y0), &rx, &ry);
+					px = r[4] + rx * r[6];
+					py = r[5] + ry * r[7];
+					if (inset) {
+						//edges of what is drawn as one piece, in the packed picture
+						Double ax, ay, bx, by, t;
+						omaf_get_packed(r[8], (cx0 - x0) / (x1 - x0), (cy0 - y0) / (y1 - y0), &ax, &ay);
+						omaf_get_packed(r[8], (cx1 - x0) / (x1 - x0), (cy1 - y0) / (y1 - y0), &bx, &by);
+						if (ax > bx) { t = ax; ax = bx; bx = t; }
+						if (ay > by) { t = ay; ay = by; by = t; }
+						ax = r[4] + ax * r[6] + inset; bx = r[4] + bx * r[6] - inset;
+						ay = r[5] + ay * r[7] + inset; by = r[5] + by * r[7] - inset;
+						if (px < ax) px = ax;
+						if (px > bx) px = bx;
+						if (py < ay) py = ay;
+						if (py > by) py = by;
+					}
+					//ours: x to the right, y up, z to the back
+					mesh_set_vertex(mesh, FLT2FIX(-e[1]*rad), FLT2FIX(e[2]*rad), FLT2FIX(-e[0]*rad),
+					                FLT2FIX(-e[1]), FLT2FIX(e[2]), FLT2FIX(-e[0]),
+					                FLT2FIX(px / vals[4]), FLT2FIX(1 - py / vals[5]));
+				}
+			}
+			for (j=0; j<nb_v; j++) {
+				for (k=0; k<nb_h; k++) {
+					u32 a = first + j*(nb_h+1) + k, b = a + nb_h + 1;
+					mesh_set_triangle(mesh, a, b, b+1);
+					mesh_set_triangle(mesh, a, b+1, a+1);
+				}
+			}
+		}
+	}
+	mesh_update_bounds(mesh);
+	return mesh->i_count ? GF_TRUE : GF_FALSE;
+}
+
 void mesh_new_rectangle_ex(GF_Mesh *mesh, SFVec2f size, SFVec2f *orig, u32 flip, u32 rotate)
 {
 	Fixed x = - size.x / 2;

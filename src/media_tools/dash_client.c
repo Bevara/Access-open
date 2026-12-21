@@ -7188,6 +7188,24 @@ retry_pending_rep:
 			}
 
 		}
+		//the sums above are wrong if a picture of the whole is there too, or tiles of different sizes in a row or
+		//column: when the size of the whole is known in SRD units, scale each group to it and keep the largest
+		if (srd->srd_fw && srd->srd_fh) {
+			u32 full_w=0, full_h=0;
+			for (group_i=0; group_i<gf_list_count(dash->groups); group_i++) {
+				u32 w, h;
+				GF_DASH_Group *group = gf_list_get(dash->groups, group_i);
+				if ((group->srd_desc != srd) || !group->srd_w || !group->srd_h) continue;
+				w = (u32) ( (u64) group->adaptation_set->max_width * srd->srd_fw / group->srd_w);
+				h = (u32) ( (u64) group->adaptation_set->max_height * srd->srd_fh / group->srd_h);
+				if (w>full_w) full_w = w;
+				if (h>full_h) full_h = h;
+			}
+			if (full_w && full_h) {
+				srd->width = full_w;
+				srd->height = full_h;
+			}
+		}
 		gf_dash_set_tiles_quality(dash, srd, GF_TRUE);
 	}
 

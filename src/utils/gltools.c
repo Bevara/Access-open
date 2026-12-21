@@ -1204,6 +1204,9 @@ Bool gf_gl_txw_setup(GF_GLTextureWrapper *tx, u32 pix_fmt, u32 width, u32 height
 		u32 glmode = GL_NEAREST;
 		if ((tx->nb_textures==1) && linear_interp && !tx->is_yuv)
 			glmode = GL_LINEAR;
+		//planar YUV: each plane is a picture of its own. Packed YUV is not, its texels hold several pixels
+		else if ((tx->nb_textures>1) && linear_interp && tx->is_yuv && (tx->bit_depth<=8))
+			glmode = GL_LINEAR;
 #endif
 		tx->first_tx_load = GF_TRUE;
 		tx->scale_10bit = 0;
@@ -1731,11 +1734,11 @@ static void get_yuv_color_matrix(GF_GLTextureWrapper *tx, GF_Matrix *mx)
 
 		if (mx_code==GF_CICP_MX_YCgCo) {
 			GF_LOG(GF_LOG_WARNING, GF_LOG_MMIO, ("[GL] YCgCo matrix not supported, will use BT709\n"));
-			yc = &YUVMatrices[1];
+			yc = &YUVMatrices[0];
 		}
 		else if (mx_code==GF_CICP_MX_YDzDx) {
 			GF_LOG(GF_LOG_WARNING, GF_LOG_MMIO, ("[GL] YDxDy matrix not supported, will use BT709\n"));
-			yc = &YUVMatrices[1];
+			yc = &YUVMatrices[0];
 		} else {
 			for (i=0; i<count; i++) {
 				if (YUVMatrices[i].cicp == mx_code) {
@@ -1745,11 +1748,12 @@ static void get_yuv_color_matrix(GF_GLTextureWrapper *tx, GF_Matrix *mx)
 			}
 			if (!yc) {
 				GF_LOG(GF_LOG_ERROR, GF_LOG_MMIO, ("[GL] Unrecognized matrix coefficient value %d, will use BT709\n", mx_code));
-				yc = &YUVMatrices[1];
+				yc = &YUVMatrices[0];
 			}
 		}
 	} else {
-		yc = &YUVMatrices[1];
+		//not signaled: BT709 for HD, BT601 below, as web browsers do
+		yc = (tx->height>=720) ? &YUVMatrices[0] : &YUVMatrices[2];
 	}
 
 	Kg = 1.0 - yc->Kr - yc->Kb;

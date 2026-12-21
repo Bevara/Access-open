@@ -529,6 +529,12 @@ static Bool tx_setup_format(GF_TextureHandler *txh)
 			if (p && p->value.boolean) full_range = GF_TRUE;
 			p = gf_filter_pid_get_property(txh->stream->odm->pid, GF_PROP_PID_COLR_MX);
 			if (p) cmx = p->value.uint;
+
+			//not signaled, tile of a larger picture: go by the size of that picture (see gf_gl_txw_setup)
+			if ((cmx == GF_CICP_MX_UNSPECIFIED) && txh->stream->srd_h && txh->stream->srd_full_h) {
+				u32 full_h = (u32) ( (u64) txh->height * txh->stream->srd_full_h / txh->stream->srd_h);
+				cmx = (full_h>=720) ? GF_CICP_MX_BT709 : GF_CICP_MX_SMPTE170;
+			}
 		}
 
 		txh->tx_io->tx.pbo_state = (txh->compositor->gl_caps.pbo && txh->compositor->pbo) ? GF_GL_PBO_BOTH : GF_GL_PBO_NONE;

@@ -25,9 +25,21 @@
 
 #include "sdl_out.h"
 
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+#include <emscripten.h>
+#endif
+
 #define SDLAUD()	SDLAudCtx *ctx = (SDLAudCtx *)dr->opaque
 
 static void sdl_close_audio() {
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+	/*SDL only disconnects its node: a callback the browser has already queued still comes once the device is
+	freed, and as soon as another one is open nothing stops it from using that memory*/
+	EM_ASM({
+		var sdl = Module['SDL2'];
+		if (sdl && sdl['audio'] && sdl['audio']['scriptProcessorNode']) sdl['audio']['scriptProcessorNode']['onaudioprocess'] = null;
+	});
+#endif
 	SDL_CloseAudio();
 }
 

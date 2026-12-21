@@ -2034,6 +2034,18 @@ static GF_Err dashdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		if (p && p->value.string) cache_redirect = GF_TRUE;
 
 		p = gf_filter_pid_get_property(pid, GF_PROP_PID_FILEPATH);
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		//the cache is there from the first bytes on, and nothing can block until the last: unless the manifest is
+		//complete already, wait for it in the packets
+		if (p && !cache_redirect) {
+			const GF_PropertyValue *dm = gf_filter_pid_get_property(pid, GF_PROP_PID_DOWNLOAD_SESSION);
+			if (dm && dm->value.ptr) {
+				GF_NetIOStatus status = GF_NETIO_DATA_TRANSFERED;
+				gf_dm_sess_get_stats((GF_DownloadSession *) dm->value.ptr, NULL, NULL, NULL, NULL, NULL, &status);
+				if (status != GF_NETIO_DATA_TRANSFERED) p = NULL;
+			}
+		}
+#endif
 		if (!p && !cache_redirect) {
 			GF_FilterPacket *pck = gf_filter_pid_get_packet(pid);
 			if (!pck) {
@@ -3262,6 +3274,8 @@ GF_Err dashdmx_process(GF_Filter *filter)
 		ctx->mpd_pid = NULL;
 		e = dashdmx_configure_pid(filter, pid, GF_FALSE);
 		if (e) return e;
+		//manifest still incomplete
+		if (ctx->load_file) return GF_OK;
 	}
 
 	//reset group states and update stats

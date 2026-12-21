@@ -1327,8 +1327,9 @@ static void TraverseVRGeometry(GF_Node *node, void *rs, Bool is_destroy)
 		sphere_angles.min_phi = -GF_PI2 + GF_PI * vrinfo.srd_y / vrinfo.srd_max_y;
 		sphere_angles.max_phi = -GF_PI2 + GF_PI * (vrinfo.srd_h +  vrinfo.srd_y) / vrinfo.srd_max_y;
 
-		sphere_angles.min_theta = GF_2PI * vrinfo.srd_x / vrinfo.srd_max_x;
-		sphere_angles.max_theta = GF_2PI * ( vrinfo.srd_w + vrinfo.srd_x ) / vrinfo.srd_max_x;
+		//the centre of the picture is the front, as on the full sphere
+		sphere_angles.min_theta = GF_2PI * vrinfo.srd_x / vrinfo.srd_max_x - GF_PI2;
+		sphere_angles.max_theta = GF_2PI * ( vrinfo.srd_w + vrinfo.srd_x ) / vrinfo.srd_max_x - GF_PI2;
 
 		if (gf_node_dirty_get(node)) {
 			u32 radius;
@@ -1666,6 +1667,8 @@ void compositor_init_vrhud(GF_Compositor *compositor, GF_Node *node)
 
 void get_tx_coords_from_angle(GF_TraverseState *tr_state, GF_TextureHandler *txh, Bool horizontal, u32 *min_coord, u32 *max_coord);
 
+Bool mesh_new_omaf(GF_Mesh *mesh, Fixed radius, const GF_PropertyValue *regions);
+
 static void TraverseSRDSphere(GF_Node *node, void *rs, Bool is_destroy)
 {
 	GF_TextureHandler *txh;
@@ -1684,8 +1687,12 @@ static void TraverseSRDSphere(GF_Node *node, void *rs, Bool is_destroy)
 	txh = gf_sc_texture_get_handler( ((M_Appearance *) tr_state->appear)->texture );
 	if (!txh->stream) return;
 
+	const GF_PropertyValue *omaf = NULL;
+	if (txh->stream->odm && txh->stream->odm->pid)
+		omaf = gf_filter_pid_get_property_str(txh->stream->odm->pid, "OMAFRegions");
+
 	if (gf_node_dirty_get(node) || txh->stream->srd_map_changed || (tr_state->traversing_mode==TRAVERSE_DRAW_3D)) {
-		if (! gf_mo_get_srd_info(txh->stream, &vrinfo))
+		if (! gf_mo_get_srd_info(txh->stream, &vrinfo) && !omaf)
 			return;
 
 		if (gf_node_dirty_get(node) || txh->stream->srd_map_changed) {
@@ -1703,7 +1710,9 @@ static void TraverseSRDSphere(GF_Node *node, void *rs, Bool is_destroy)
 				srd = gf_filter_pid_get_property(txh->stream->odm->pid, GF_PROP_PID_SRD_MAP);
 				srd_ref = gf_filter_pid_get_property(txh->stream->odm->pid, GF_PROP_PID_SRD_REF);
 			}
-			if (srd && srd_ref) {
+			if (omaf && mesh_new_omaf(stack->mesh, INT2FIX(radius), omaf)) {
+				//nothing else to do
+			} else if (srd && srd_ref) {
 void mesh_new_spherical_srd(GF_Mesh *mesh, Fixed radius, const GF_PropertyValue *srd_map, const GF_PropertyValue *srd_ref);
 				mesh_new_spherical_srd(stack->mesh, -1 * INT2FIX(radius), srd, srd_ref);
 			} else {
@@ -1726,7 +1735,10 @@ void mesh_new_spherical_srd(GF_Mesh *mesh, Fixed radius, const GF_PropertyValue 
 			visual_3d_draw(tr_state, stack->mesh);
 			visual_3d_enable_depth_buffer(tr_state->visual, GF_TRUE);
 
-			if (!tr_state->visual->compositor->gazer_enabled) {
+			//what is visible is looked for in an equirectangular picture: there is nothing to tell for OMAF regions
+			if (omaf) {
+			}
+			else if (!tr_state->visual->compositor->gazer_enabled) {
 				u32 min_x, max_x, min_y, max_y;
 
 				get_tx_coords_from_angle(tr_state, txh, GF_TRUE, &min_x, &max_x);

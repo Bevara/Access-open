@@ -353,7 +353,7 @@ static GF_Err compose_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 				return GF_NOT_SUPPORTED;
 			if (odm->mo) {
 				odm->mo->config_changed = GF_TRUE;
-				if (gf_filter_pid_get_property(pid, GF_PROP_PID_SRD_MAP))
+				if (gf_filter_pid_get_property(pid, GF_PROP_PID_SRD_MAP) || gf_filter_pid_get_property_str(pid, "OMAFRegions"))
 					odm->mo->srd_map_changed  = GF_TRUE;
 
 				gf_mo_update_caps_ex(odm->mo, GF_TRUE);
@@ -581,6 +581,10 @@ static GF_Err compose_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		if (scene_vr_type) {
 			prop = gf_filter_pid_get_property(pid, GF_PROP_PID_SRD_MAP);
 			if (prop) scene_vr_type = 2;
+		}
+		//OMAF picture whose projection type does not tell everything: cube, packed regions, rotation, left view
+		if (!sep || scene_vr_type) {
+			if (gf_filter_pid_get_property_str(pid, "OMAFRegions")) scene_vr_type = 2;
 		}
 		if (scene_vr_type) {
 			if (scene->vr_type != scene_vr_type) reset = GF_TRUE;
@@ -1084,7 +1088,7 @@ static GF_FilterArgs CompositorArgs[] =
 
 
 	{ OFFS(tvtn), "number of point sampling for tile visibility algorithm", GF_PROP_UINT, "30", NULL, GF_FS_ARG_UPDATE|GF_FS_ARG_HINT_EXPERT},
-	{ OFFS(tvtt), "number of points above which the tile is considered visible", GF_PROP_UINT, "8", NULL, GF_FS_ARG_UPDATE|GF_FS_ARG_HINT_EXPERT},
+	{ OFFS(tvtt), "number of points above which the tile is considered visible", GF_PROP_UINT, "2", NULL, GF_FS_ARG_UPDATE|GF_FS_ARG_HINT_EXPERT},
 	{ OFFS(tvtd), "debug tiles and full coverage SRD\n"
 		"- off: regular draw\n"
 		"- partial: only displaying partial tiles, not the full sphere video\n"

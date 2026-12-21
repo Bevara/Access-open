@@ -986,6 +986,11 @@ void gf_sc_unload(GF_Compositor *compositor)
 	gf_sc_texture_cleanup_hw(compositor);
 
 	if (compositor->video_out) {
+#ifndef GPAC_DISABLE_3D
+		//shaders go before the GL context, which the video output closes: WebGL traps on a call without context
+		if (compositor->visual && gf_list_count(compositor->visual->compiled_programs))
+			visual_3d_reset_graphics(compositor->visual);
+#endif
 		GF_LOG(GF_LOG_DEBUG, GF_LOG_COMPOSE, ("[Compositor] Closing video output\n"));
 		compositor->video_out->Shutdown(compositor->video_out);
 		gf_modules_close_interface((GF_BaseInterface *)compositor->video_out);

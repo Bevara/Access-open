@@ -1109,6 +1109,11 @@ static void gf_scene_get_video_size(GF_MediaObject *mo, u32 *w, u32 *h)
 		*w = *h;
 		*h = t;
 	}
+	//tile of a larger picture: the scene has the size of that picture
+	if (mo->srd_w && mo->srd_h && mo->srd_full_w && mo->srd_full_h) {
+		*w = (u32) ( (u64) *w * mo->srd_full_w / mo->srd_w);
+		*h = (u32) ( (u64) *h * mo->srd_full_h / mo->srd_h);
+	}
 
 #ifndef GPAC_DISABLE_3D
 	if (mo->odm) {
@@ -1628,6 +1633,8 @@ static void create_movie(GF_Scene *scene, GF_Node *root, const char *tr_name, co
 		//force  appearance material2D.filled = TRUE
 		n2 = is_create_node(scene->graph, TAG_MPEG4_Material2D, NULL);
 		((M_Material2D *)n2)->filled = GF_TRUE;
+		//in 3D the texture is multiplied by the emissive color, 0.8 by default
+		((M_Material2D *)n2)->emissiveColor.red = ((M_Material2D *)n2)->emissiveColor.green = ((M_Material2D *)n2)->emissiveColor.blue = FIX_ONE;
 		((M_Appearance *)app)->material = n2;
 		gf_node_register(n2, app);
 	} else if (scene->vr_type && !is_untransform) {
@@ -1857,6 +1864,18 @@ void gf_scene_regenerate(GF_Scene *scene)
 		SFURL url;
 		u32 sw, sh;
 		s32 min_x, max_x, min_y, max_y;
+		i=0;
+
+		//objects are drawn in the order of the list, without depth test: a picture of the whole goes first, below its tiles
+		while ((a_odm = (GF_ObjectManager*)gf_list_enum(scene->resources, &i))) {
+			if (!a_odm->mo || !a_odm->mo->srd_w || !a_odm->mo->srd_h) continue;
+			if ((a_odm->mo->srd_w != a_odm->mo->srd_full_w) || (a_odm->mo->srd_h != a_odm->mo->srd_full_h)) continue;
+			if (i>1) {
+				gf_list_rem(scene->resources, i-1);
+				gf_list_insert(scene->resources, a_odm, 0);
+			}
+			break;
+		}
 		i=0;
 
 		//we use 0 (and not INT_MAX) to always display the same thing regardless of holes in the srd description
