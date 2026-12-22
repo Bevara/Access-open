@@ -149,6 +149,7 @@ struct __gf_download_session
 EM_JS(int, dm_fetch_cancel, (int sess), {
   let fetcher = Module._get_fetcher(sess);
   if (!fetcher) return -1;
+  fetcher._gone = true;
   fetcher._controller.abort();
   Module._del_fetcher(fetcher);
   return 0;
@@ -219,7 +220,20 @@ static void gf_dm_sess_reset(GF_DownloadSession *sess)
  * registry up first: one instance's response went to another's heap ("memory
  * access out of bounds"), and the others waited on a fetcher that never moved
  * until the idle timeout ended their session. libgpac keeps only the page-wide
- * settings (gpac_fetch, gpac_fetch_mode, gpac_extra_headers). */
+ * settings (gpac_fetch, gpac_fetch_mode, gpac_extra_headers).
+ *
+ * _fetcher_resume asks the server for the rest of a file whose download went
+ * silent. A read() may stay pending for ever: Chrome does it when the
+ * connection is cut halfway. The session then polled for ever, and so it did
+ * when the read() was rejected.
+ * It is done for a GET whose length is known, a live stream may stay silent. The first connection is kept until the new one has answered with
+ * the same file: if it wakes up meanwhile, the new one is dropped. A server
+ * that ignores Range sends the file again, and what we have is skipped.
+ *
+ * Chrome also leaves a read() pending, about once in a hundred files of 16 MB,
+ * when the server has sent everything but had not given the length; asking
+ * again works. _fetcher_reread does it, and compares the end of what we have:
+ * a live stream sends something else and keeps its first connection. */
 EM_JS(int, fs_fetch_setup, (), {
 	if ((typeof libgpac.gpac_fetch == 'boolean') && !libgpac.gpac_fetch) return 2;
 	if (typeof Module._fetcher_set_header == 'function') return 1;
@@ -234,6 +248,117 @@ EM_JS(int, fs_fetch_setup, (), {
 		Module._del_fetcher = (fetcher) => {
 		  let i = Module._fetchers.indexOf(fetcher);
 		  if (i>=0) Module._fetchers.splice(i, 1);
+		};
+		Module._fetcher_reread = async (f) => {
+		  let bytes = f._bytes;
+		  let request = f._options;
+		  let ctrl = new AbortController();
+		  let timer = 0;
+		  let waiting = () => !f._gone && (f._options === request) && (f._bytes == bytes) && (f._state == 0);
+		  let alive = () => {
+			clearTimeout(timer);
+			timer = setTimeout(() => ctrl.abort(), 10000);
+		  };
+		  f._resuming = true;
+		  f._resumes++;
+		  try {
+			alive();
+			let response = await fetch(f._url, Object.assign({}, request, {signal: ctrl.signal, cache: 'no-store'}));
+			if (response.status != 200) throw 'refused';
+			let reader = response.body.getReader();
+			let tail = f._tail;
+			let pos = 0;
+			let block = null;
+			while (pos < bytes) {
+			  block = await reader.read();
+			  if (!waiting()) throw 'awake';
+			  alive();
+			  let end = block.done ? pos : (pos + block.value.byteLength);
+			  let same = !block.done;
+			  // the part of this block that falls in the tail: bytes - tail.length .. bytes
+			  for (let i = Math.max(pos, bytes - tail.length); same && (i < Math.min(end, bytes)); i++)
+				same = (block.value[i - pos] == tail[i - bytes + tail.length]);
+			  if (!same) {
+				f._live = true;
+				throw 'another content';
+			  }
+			  if (end >= bytes) break;
+			  pos = end;
+			}
+			let old = f._controller;
+			f._controller = ctrl;
+			f._reader = reader;
+			f._failed = null;
+			f._ab = block.value.subarray(bytes - pos);
+			f._block_pos = 0;
+			f._bytes += f._ab.byteLength;
+			f._state = f._ab.byteLength ? 2 : 1;
+			old.abort();
+		  } catch (e) {
+			ctrl.abort();
+		  }
+		  clearTimeout(timer);
+		  if (f._options !== request) return;
+		  f._read_at = performance.now();
+		  f._resuming = false;
+		};
+		Module._fetcher_resume = (f) => {
+		  let now = performance.now();
+		  if (f._resuming || (!f._failed && (now - f._read_at < 3000))) return;
+		  if (f._failed && f._resumes && (now - f._read_at < 3000)) return;
+		  if (f._tail && !f._live && (f._resumes < 5)) {
+			Module._fetcher_reread(f);
+			return;
+		  }
+		  if (!f._total || (f._bytes >= f._total) || (f._resumes >= 5)) {
+			if (f._failed || (f._total && (f._resumes >= 5))) {
+			  err('fetcher: download interrupted after ' + f._bytes + ' bytes' + (f._failed ? ': ' + f._failed : ''));
+			  f._error = -43; // GF_IP_CONNECTION_CLOSED
+			  f._state = 3;
+			  f._controller.abort();
+			}
+			return;
+		  }
+		  f._resuming = true;
+		  f._resumes++;
+		  let bytes = f._bytes;
+		  let from = f._first + bytes;
+		  let request = f._options;
+		  let ctrl = new AbortController();
+		  let timer = setTimeout(() => ctrl.abort(), 10000);
+		  let headers = Object.assign({}, request.headers);
+		  headers['range'] = 'bytes=' + from + '-' + (f._first + f._total - 1);
+		  let options = Object.assign({}, request, {headers: headers, signal: ctrl.signal, cache: 'no-store'});
+		  fetch(f._url, options).then( (response) => {
+			let length = +response.headers.get('content-length');
+			let date = response.headers.get('last-modified');
+			let range = response.headers.get('content-range');
+			let same = (!date || !f._date || (date == f._date));
+			if (response.status == 206) {
+			  if (length != f._total - bytes) same = false;
+			  if (range && !range.startsWith('bytes ' + from + '-')) same = false;
+			} else if ((response.status != 200) || f._first || (length != f._total)) {
+			  same = false;
+			}
+			if (f._gone || (f._options !== request) || (f._bytes != bytes) || (f._state != 0) || !same) {
+			  ctrl.abort();
+			  return;
+			}
+			let old = f._controller;
+			f._controller = ctrl;
+			f._reader = response.body.getReader();
+			f._skip = (response.status == 200) ? bytes : 0;
+			f._failed = null;
+			f._state = 1;
+			old.abort();
+		  })
+		  .catch( (e) => {})
+		  .finally( () => {
+			clearTimeout(timer);
+			if (f._options !== request) return;
+			f._read_at = performance.now();
+			f._resuming = false;
+		  });
 		};
 		Module._fetcher_set_header = cwrap('gf_dm_sess_push_header', null, ['number', 'string', 'string']);
 		Module._fetcher_set_reply = cwrap('gf_dm_sess_async_reply', null, ['number', 'number', 'string']);
@@ -560,11 +685,29 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
 	options.body = new Blob(body_ab, {type: mime_type} );
   }
   fetcher._state = 0;
+  fetcher._url = url;
+  fetcher._options = options;
+  fetcher._resuming = false;
+  fetcher._error = 0;
+  fetcher._reader = null;
+  fetcher._total = 0;
   fetch(url, options).then( (response) => {
 	if (response.ok) {
 	  fetcher._state = 1;
 	  fetcher._bytes = 0;
 	  fetcher._reader = response.body.getReader();
+	  fetcher._resumes = 0;
+	  fetcher._skip = 0;
+	  fetcher._failed = null;
+	  // what _fetcher_resume needs: the length still to come, and where it starts in the file
+	  let range = options.headers['range'];
+	  fetcher._first = (range && (response.status == 206)) ? parseInt(range.substring(6)) : 0;
+	  fetcher._date = response.headers.get('last-modified');
+	  if ((options.method == 'GET') && !response.headers.get('content-encoding'))
+		fetcher._total = +response.headers.get('content-length');
+	  // no length: _fetcher_reread needs the last bytes received
+	  fetcher._live = false;
+	  fetcher._tail = ((options.method == 'GET') && !fetcher._total && (response.status == 200)) ? new Uint8Array(0) : null;
 
 	  let final_url = null;
 	  if (response.redirected) final_url = response.url;
@@ -580,7 +723,7 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
 	}
   })
   .catch( (e) => {
-	  if (e.name !== 'AbortError') printErr('fetcher exception ' + e);
+	  if (e.name !== 'AbortError') err('fetcher exception ' + e);
 	  ret = -14; // libgpac.REMOTE_SERVICE_ERROR
 	  Module._del_fetcher(fetcher);
   });
@@ -591,23 +734,40 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
 EM_JS(int, dm_fetch_data, (int sess, int buffer, int buffer_size, int read_size), {
   let f = Module._get_fetcher(sess);
   if (!f) return -1;
+  if ((f._state==0) && f._reader) Module._fetcher_resume(f);
   if (f._state==0) return -44;
-  if (f._state==3) return -12;
+  if (f._state==3) return f._error || -12;
   if (f._state==4) return 1;
   if (f._state == 1) {
+	let reader = f._reader;
 	f._state = 0;
-	f._reader.read().then( (block) => {
+	f._read_at = performance.now();
+	reader.read().then( (block) => {
+		// resumed on another connection meanwhile
+		if (f._reader !== reader) return;
 		if (block.done) {
 			f._state = 4;
 		} else {
 			f._ab = block.value;
+			if (f._skip) {
+				let skip = Math.min(f._skip, f._ab.byteLength);
+				f._skip -= skip;
+				f._ab = f._ab.subarray(skip);
+				if (!f._ab.byteLength) {
+					f._state = 1;
+					return;
+				}
+			}
+			f._resumes = 0;
 			f._bytes += f._ab.byteLength;
 			f._block_pos = 0;
 			f._state = 2;
+			// a copy, not a view: the block is freed once read. A small block may leave a short tail
+			if (f._tail) f._tail = f._ab.slice(-65536);
 		}
 	})
 	.catch( e => {
-		f._state = 0;
+		if (f._reader === reader) f._failed = e;
 	});
 	if (f._state==0) return -44;
   }
