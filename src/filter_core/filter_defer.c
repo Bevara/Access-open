@@ -83,6 +83,130 @@ static Bool freg_in_chains(const GF_FilterRegister *freg)
 	return (freg->configure_pid && !(freg->flags & (GF_FS_REG_EXPLICIT_ONLY|GF_FS_REG_SCRIPT|GF_FS_REG_CUSTOM))) ? GF_TRUE : GF_FALSE;
 }
 
+static const GF_FilterRegister *gf_fs_find_registered(GF_FilterSession *fsess, const char *name)
+{
+	u32 i, count = gf_list_count(fsess->registry);
+	for (i=0; i<count; i++) {
+		const GF_FilterRegister *freg = gf_list_get(fsess->registry, i);
+		if (!strcmp(freg->name, name)) return freg;
+	}
+	return NULL;
+}
+
+/*whether a filter converts what the pid is to what is asked of it. gf_filter_pid_caps_negociate_match() looks at the names of the
+properties only, and lets the filter refuse the values once loaded: too late to know if another one is needed*/
+static Bool freg_converts(const GF_FilterRegister *freg, GF_FilterPid *pid)
+{
+	u32 i, pass;
+	if (!freg_in_chains(freg) || !freg->reconfigure_output || (freg==pid->filter->freg)) return GF_FALSE;
+	if (gf_list_find(pid->filter->blacklisted, (void *)freg)>=0) return GF_FALSE;
+	if (pid->adapters_blacklist && (gf_list_find(pid->adapters_blacklist, (void *)freg)>=0)) return GF_FALSE;
+	if (!gf_filter_pid_caps_match(pid, freg, NULL, NULL, NULL, pid->filter->dst_filter, -1)) return GF_FALSE;
+	if (!gf_filter_pid_caps_negociate_match(pid, freg)) return GF_FALSE;
+
+	//first what it takes, then what it gives; a filter that lists no value for a property is given the benefit of the doubt
+	for (pass=0; pass<2; pass++) {
+		u32 idx=0;
+		while (1) {
+			u32 p4cc=0;
+			const char *pname=NULL;
+			Bool listed=GF_FALSE, found=GF_FALSE;
+			const GF_PropertyValue *p = gf_props_enum_property(pid->caps_negotiate, &idx, &p4cc, &pname);
+			if (!p) break;
+			if (!pass) p = p4cc ? gf_filter_pid_get_property(pid, p4cc) : gf_filter_pid_get_property_str(pid, pname);
+			if (!p) continue;
+			for (i=0; i<freg->nb_caps; i++) {
+				const GF_FilterCapability *cap = &freg->caps[i];
+				if (!(cap->flags & GF_CAPFLAG_RECONFIG) || !(cap->flags & (pass ? GF_CAPFLAG_OUTPUT : GF_CAPFLAG_INPUT))) continue;
+				if (p4cc ? (cap->code!=p4cc) : (!cap->name || !pname || strcmp(cap->name, pname))) continue;
+				//no value: decided by the filter
+				if (!cap->val.value.uint) return GF_TRUE;
+				listed = GF_TRUE;
+				if (gf_props_equal(p, &cap->val)) found = GF_TRUE;
+			}
+			if (listed && !found) return GF_FALSE;
+		}
+	}
+	return GF_TRUE;
+}
+
+Bool gf_filter_pid_defer_adapter(GF_FilterPid *pid)
+{
+	u32 i, count;
+	Bool do_wait;
+	GF_List *dests;
+	GF_Filter *dst = NULL;
+	GF_FilterSession *fsess = pid->filter->session;
+
+	if (!fsess->on_unresolved) return GF_FALSE;
+	if (pid->defer_adapter) {
+		if (pid->defer_waiting && !fsess->in_final_flush) return GF_TRUE;
+		//answered, or nobody will: let the packets through again
+		for (i=0; i<pid->num_destinations; i++) {
+			GF_FilterPidInst *pidi = gf_list_get(pid->destinations, i);
+			if (!pidi->defer_blocked) continue;
+			pidi->defer_blocked = GF_FALSE;
+			safe_int_dec(&pidi->detach_pending);
+		}
+		pid->defer_adapter = pid->defer_waiting = GF_FALSE;
+	}
+	if (fsess->in_final_flush || pid->defer_adapter_exhausted) return GF_FALSE;
+
+	count = gf_list_count(fsess->registry);
+	for (i=0; i<count; i++) {
+		if (freg_converts(gf_list_get(fsess->registry, i), pid)) return GF_FALSE;
+	}
+	for (i=0; i<pid->num_destinations && !dst; i++) {
+		GF_FilterPidInst *pidi = gf_list_get(pid->destinations, i);
+		if (gf_list_find(pid->caps_negotiate_pidi_list, pidi)>=0) dst = pidi->filter;
+	}
+	if (!dst) dst = pid->caps_dst_filter;
+	if (!dst) return GF_FALSE;
+
+	if (!pid->defer_id) pid->defer_id = ++fsess->last_defer_pid;
+	pid->defer_request = ++fsess->last_defer_request;
+	pid->defer_adapter = GF_TRUE;
+	dests = gf_list_new();
+	gf_list_add(dests, dst);
+	fsess->unresolved_dests = dests;
+	do_wait = fsess->on_unresolved(fsess->on_unresolved_udta, pid, pid->defer_id, pid->defer_request);
+	fsess->unresolved_dests = NULL;
+	gf_list_del(dests);
+	if (!do_wait) {
+		pid->defer_adapter = GF_FALSE;
+		pid->defer_adapter_exhausted = GF_TRUE;
+		return GF_FALSE;
+	}
+	GF_LOG(GF_LOG_INFO, GF_LOG_FILTER, ("PID %s in filter %s suspended until a conversion filter to %s is found\n", pid->name, pid->filter->name, dst->name));
+	pid->defer_waiting = GF_TRUE;
+	//the destination does not know the format of what it was already sent
+	for (i=0; i<pid->num_destinations; i++) {
+		GF_FilterPidInst *pidi = gf_list_get(pid->destinations, i);
+		if (gf_list_find(pid->caps_negotiate_pidi_list, pidi)<0) continue;
+		pidi->defer_blocked = GF_TRUE;
+		safe_int_inc(&pidi->detach_pending);
+		if (!pidi->filter->sticky) pidi->filter->sticky = 2;
+	}
+	return GF_TRUE;
+}
+
+void gf_filter_defer_adapter_task(GF_FSTask *task)
+{
+	u32 i;
+	GF_Filter *filter = task->filter;
+	if (filter->finalized || filter->removed) return;
+	if (!filter->session->in_final_flush) {
+		for (i=0; i<filter->num_output_pids; i++) {
+			GF_FilterPid *pid = gf_list_get(filter->output_pids, i);
+			if (!pid || !pid->defer_adapter || !pid->defer_waiting) continue;
+			task->requeue_request = GF_TRUE;
+			task->schedule_next_time = gf_sys_clock_high_res() + 5000;
+			return;
+		}
+	}
+	gf_filter_renegotiate_output_task(task);
+}
+
 GF_EXPORT
 GF_Err gf_fs_defer_done(GF_FilterSession *fsess, u32 request, const char *filter_name)
 {
@@ -92,6 +216,17 @@ GF_Err gf_fs_defer_done(GF_FilterSession *fsess, u32 request, const char *filter
 	pid = gf_fs_get_deferred(fsess, request, NULL);
 	if (!pid) return GF_NOT_FOUND;
 
+	//a conversion filter: gf_filter_renegotiate_output() finds it among those registered
+	if (pid->defer_adapter) {
+		if (!filter_name) pid->defer_adapter_exhausted = GF_TRUE;
+		else if (strcmp(filter_name, "*")) {
+			freg = gf_fs_find_registered(fsess, filter_name);
+			if (!freg) return GF_FILTER_NOT_FOUND;
+			if (!freg_converts(freg, pid)) return GF_NOT_SUPPORTED;
+		}
+		pid->defer_waiting = GF_FALSE;
+		return GF_OK;
+	}
 	//filters came for another pid: search again, and ask again if they do not help
 	if (filter_name && !strcmp(filter_name, "*")) {
 		pid->defer_step = NULL;
@@ -99,12 +234,7 @@ GF_Err gf_fs_defer_done(GF_FilterSession *fsess, u32 request, const char *filter
 		return GF_OK;
 	}
 	if (filter_name) {
-		u32 i, count = gf_list_count(fsess->registry);
-		for (i=0; i<count; i++) {
-			freg = gf_list_get(fsess->registry, i);
-			if (!strcmp(freg->name, filter_name)) break;
-			freg = NULL;
-		}
+		freg = gf_fs_find_registered(fsess, filter_name);
 		if (!freg) return GF_FILTER_NOT_FOUND;
 		if (!freg_in_chains(freg)
 			|| (freg==pid->filter->freg)
@@ -263,6 +393,33 @@ char *gf_fs_describe_unresolved(GF_FilterSession *fsess, GF_FilterPid *pid)
 		const GF_FilterRegister *freg = gf_list_get(pid->filter->blacklisted, i);
 		if (i) js_add(&t, ",");
 		js_str(&t, freg->name);
+	}
+	if (pid->defer_adapter) {
+		nb_out = count;
+		count = pid->adapters_blacklist ? gf_list_count(pid->adapters_blacklist) : 0;
+		for (i=0; i<count; i++) {
+			const GF_FilterRegister *freg = gf_list_get(pid->adapters_blacklist, i);
+			if (nb_out) js_add(&t, ",");
+			nb_out++;
+			js_str(&t, freg->name);
+		}
+		//what the destination asks for
+		js_add(&t, "],\"convert\":[");
+		idx = nb_out = 0;
+		while (1) {
+			u32 p4cc=0;
+			const char *pname=NULL;
+			const GF_PropertyValue *p = gf_props_enum_property(pid->caps_negotiate, &idx, &p4cc, &pname);
+			if (!p) break;
+			if (nb_out) js_add(&t, ",");
+			nb_out++;
+			js_add(&t, "[");
+			if (p4cc) js_num(&t, p4cc);
+			else js_str(&t, pname);
+			js_add(&t, ",");
+			js_val(&t, p);
+			js_add(&t, "]");
+		}
 	}
 
 	js_add(&t, "],\"dests\":[");

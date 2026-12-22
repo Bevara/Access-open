@@ -546,6 +546,10 @@ struct __gf_filter_session
 
 //true if one of the output pids of the filter waits for a filter to be registered
 Bool gf_filter_has_deferred_pids(GF_Filter *filter);
+//a destination of the pid asked for other properties (pixel format...) and the pid's filter cannot give them: checks if a
+//registered filter converts and, if none does, asks the application for one. Returns true while the pid waits for it
+Bool gf_filter_pid_defer_adapter(GF_FilterPid *pid);
+void gf_filter_defer_adapter_task(GF_FSTask *task);
 
 
 #ifdef GPAC_HAS_QJS
@@ -1001,6 +1005,8 @@ struct __gf_filter_pid_inst
 	volatile s64 buffer_duration;
 
 	volatile s32 detach_pending;
+	//deferred resolution: detach_pending counts one while a conversion filter is looked for
+	Bool defer_blocked;
 	Bool force_flush;
 
 	void *udta;
@@ -1163,6 +1169,10 @@ struct __gf_filter_pid
 	//current request, only valid if defer_waiting
 	u32 defer_request;
 	Bool defer_waiting;
+	//the request is for a conversion filter, see gf_filter_pid_defer_adapter
+	Bool defer_adapter;
+	//the application has no conversion filter for this pid
+	Bool defer_adapter_exhausted;
 	//no filter can be provided for this pid, use regular failure
 	Bool defer_exhausted;
 	//filter to connect to even though no complete chain is known yet

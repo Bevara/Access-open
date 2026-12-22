@@ -406,7 +406,7 @@ u32 gf_fs_filters_registers_count(GF_FilterSession *session);
 */
 const GF_FilterRegister *gf_fs_get_filter_register(GF_FilterSession *session, u32 idx);
 
-/*! Callback for deferred resolution, called when no chain of registered filters connects a PID
+/*! Callback for deferred resolution, called when no chain of registered filters connects a PID, or converts it to what its destination asks for
 
 The callback may only inspect the PID and the session: the filter list is locked, and no filter can be registered from it.
 \param udta opaque passed to \ref gf_fs_set_unresolved_callback
@@ -457,6 +457,9 @@ The description is a JSON object:
 - refused: names of the filters which already refused this PID
 - dests: the filters it was to be connected to: name, encoder (codec ID if loaded as "c=CODEC", 0 otherwise) and caps
 - filters: the registered filters: name, priority, and caps unless the filter is only used when explicitly loaded
+- convert: only if the PID is already connected, to a filter that asks for other values of some properties (pixel format, audio format...)
+and no registered filter converts to them. An array of [property, value], what is asked for: the filter to provide is then one that takes
+the PID as it is and outputs these values
 
 caps is the array of capabilities, each an array [property, value, flags, priority], with null between two bundles.
 \param session filter session

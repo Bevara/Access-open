@@ -2894,6 +2894,11 @@ static void gf_filter_renegotiate_output(GF_Filter *filter, Bool force_afchain_i
 
 	for (i=0; i<filter->num_output_pids; i++) {
 		GF_FilterPid *pid = gf_list_get(filter->output_pids, i);
+		//a conversion filter is being looked for: the negotiation is kept as it is
+		if (pid->caps_negotiate && pid->defer_adapter && gf_filter_pid_defer_adapter(pid)) {
+			safe_int_inc(&filter->nb_caps_renegotiate);
+			continue;
+		}
 		if (pid->caps_negotiate) {
 			Bool is_ok = GF_FALSE;
 			Bool reconfig_direct = GF_FALSE;
@@ -2939,6 +2944,12 @@ static void gf_filter_renegotiate_output(GF_Filter *filter, Bool force_afchain_i
 				GF_LOG(GF_LOG_INFO, GF_LOG_FILTER, ("Filter %s cannot reconfigure output pids, loading filter chain for renegotiation\n", filter->name));
 			}
 
+			//nothing registered makes the conversion: ask the application before disconnecting
+			if (!is_ok && gf_filter_pid_defer_adapter(pid)) {
+				safe_int_inc(&filter->nb_caps_renegotiate);
+				gf_fs_post_task(filter->session, gf_filter_defer_adapter_task, filter, NULL, "defer_adapter", NULL);
+				continue;
+			}
 			if (!is_ok) {
 				GF_Filter *filter_dst;
 				//we are currently connected to output
