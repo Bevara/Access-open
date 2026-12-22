@@ -53,6 +53,7 @@ typedef struct
 	Bool in_seg_flush;
 	u32 cts_shift;
 	s64 ts_shift;
+	u64 init_cts_dts;
 	Bool ready;
 	Bool suspended;
 	u32 reconfig_stream;
@@ -159,12 +160,17 @@ static GF_Err ffmx_init_mux(GF_Filter *filter, GF_FFMuxCtx *ctx)
 		} else {
 			st->ts_rescale = GF_TRUE;
 		}
-		if (!ctx->keepts) {
-			GF_FilterPacket *pck = gf_filter_pid_get_packet(ipid);
-			u64 ts = gf_filter_pck_get_dts(pck);
-			if (ts == GF_FILTER_NO_TS) ts = gf_filter_pck_get_cts(pck);
-			if (ts == GF_FILTER_NO_TS) continue;
+		GF_FilterPacket *pck = gf_filter_pid_get_packet(ipid);
+		u64 dts = pck ? gf_filter_pck_get_dts(pck) : GF_FILTER_NO_TS;
+		u64 cts = pck ? gf_filter_pck_get_cts(pck) : GF_FILTER_NO_TS;
 
+		//remove B-frame priming, libavformat expects negative or 0 dts for cts=0
+		if ((dts != GF_FILTER_NO_TS) && (cts != GF_FILTER_NO_TS) && (cts > dts)) {
+			st->init_cts_dts = cts - dts;
+		}
+		if (!ctx->keepts) {
+			u64 ts = (dts != GF_FILTER_NO_TS) ? dts : cts;
+			if (ts == GF_FILTER_NO_TS) continue;
 			if (!min_ts || (min_ts * st->in_scale.den > ts * min_timescale)) {
 				min_ts = ts;
 				min_timescale = st->in_scale.den;
@@ -192,10 +198,15 @@ static GF_Err ffmx_init_mux(GF_Filter *filter, GF_FFMuxCtx *ctx)
 		//get pid delay
 		const GF_PropertyValue *p = gf_filter_pid_get_property(ipid, GF_PROP_PID_DELAY);
 		s64 delay = p ? p->value.longsint : 0;
-		//add min skip, delay is now >=0
-		delay += gf_timestamp_rescale(min_delay_skip, min_delay_ts, st->in_scale.den);
-		//may happen due to rounding
-		if (delay<0) delay=0;
+		if (st->init_cts_dts) {
+			//consume the B-frame priming offset so the stream starts at 0 (same as -PID_DELAY)
+			delay = -(s64) st->init_cts_dts;
+		} else {
+			//add min skip, delay is now >=0
+			delay += gf_timestamp_rescale(min_delay_skip, min_delay_ts, st->in_scale.den);
+			//may happen due to rounding
+			if (delay<0) delay=0;
+		}
 		st->ts_shift = delay;
 
 		if (!ctx->keepts) {
@@ -358,8 +369,12 @@ static GF_Err ffmx_initialize_ex(GF_Filter *filter, Bool use_templates)
 
 	if (ctx->proto) {
 		//special mode: open protocol and bypass muxer
+		//pass the filter args to the protocol
 		AVDictionary *opts = NULL;
-		int ret = avio_open2(&ctx->avio_ctx, url, AVIO_FLAG_WRITE|AVIO_FLAG_NONBLOCK|AVIO_FLAG_DIRECT, NULL, &opts);
+		int ret;
+		av_dict_copy(&opts, ctx->options, 0);
+		ret = avio_open2(&ctx->avio_ctx, url, AVIO_FLAG_WRITE|AVIO_FLAG_NONBLOCK|AVIO_FLAG_DIRECT, NULL, &opts);
+		//options left in opts were meant for the muxer, not for the protocol
 		av_dict_free(&opts);
 		if (ret < 0) {
 			GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[FFMux] Failed to open protocol URL %s, cannot run\n", url));
@@ -848,7 +863,7 @@ static GF_Err ffmx_process(GF_Filter *filter)
 				u8 ilced = gf_filter_pck_get_interlaced(ipck);
 				if (ilced==2) st->stream->codecpar->field_order = AV_FIELD_BB;
 				else if (ilced==1) st->stream->codecpar->field_order = AV_FIELD_TT;
-				else st->stream->codecpar->field_order = AV_FIELD_PROGRESSIVE;
+				else st->stream->codecpar->field_order = AV_FIELD_UNKNOWN;
 			}
 			else if (st->stream->codecpar->codec_type==AVMEDIA_TYPE_AUDIO) {
 				st->stream->codecpar->seek_preroll = gf_filter_pck_get_roll_info(ipck);
@@ -1482,17 +1497,17 @@ setup_stream:
 
 	//remap our props to side data
 	p = gf_filter_pid_get_property(pid, GF_PROP_PID_ISOM_TRACK_MATRIX);
-	if (p && (p->type==GF_PROP_UINT_LIST) && (p->value.uint_list.nb_items==9)) {
+	if (p && (p->type==GF_PROP_SINT_LIST) && (p->value.uint_list.nb_items==9)) {
 		u8 *data = av_malloc(sizeof(u32) * 9);
 		if (data) {
 			memcpy(data, p->value.uint_list.vals, sizeof(u32)*9);
 #if (LIBAVFORMAT_VERSION_MAJOR < 62)
-			av_stream_add_side_data(st->stream, AV_PKT_DATA_DISPLAYMATRIX, data, 32*9);
+			av_stream_add_side_data(st->stream, AV_PKT_DATA_DISPLAYMATRIX, data, sizeof(u32)*9);
 #else
 			av_packet_side_data_add(&st->stream->codecpar->coded_side_data,
 									&st->stream->codecpar->nb_coded_side_data,
 									AV_PKT_DATA_DISPLAYMATRIX,
-									data, 32 * 9, 0);
+									data, sizeof(u32) * 9, 0);
 #endif
 		}
 	}
@@ -1539,7 +1554,7 @@ setup_stream:
 		const int chroma_den = 50000;
 		const int luma_den = 10000;
 		memset(mdcv, 0, sizeof(u8)*24);
-		AVMasteringDisplayMetadata *data = av_malloc(sizeof(AVMasteringDisplayMetadata));
+		AVMasteringDisplayMetadata *data = av_mallocz(sizeof(AVMasteringDisplayMetadata));
 		GF_BitStream *bs = gf_bs_new(p->value.data.ptr, p->value.data.size, GF_BITSTREAM_READ);
 		if (data) {
 			data->display_primaries[1][0].num = gf_bs_read_u16(bs);
@@ -1562,6 +1577,9 @@ setup_stream:
 			data->max_luminance.den = luma_den;
 			data->min_luminance.num = gf_bs_read_u32(bs);
 			data->min_luminance.den = luma_den;
+			//mark all fields as valid, else muxers (e.g. Matroska) discard the metadata
+			data->has_primaries = 1;
+			data->has_luminance = 1;
 #if (LIBAVFORMAT_VERSION_MAJOR < 62)
 			av_stream_add_side_data(st->stream, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, (u8*) data, sizeof(AVMasteringDisplayMetadata));
 #else

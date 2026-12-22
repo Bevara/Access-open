@@ -394,7 +394,7 @@ GF_Err gf_file_move(const char *fileName, const char *newFileName)
 		if (wcsNewFileName) gf_free(wcsNewFileName);
 		e = GF_IO_ERR;
 	} else {
-		op_result = MoveFileW(wcsFileName, wcsNewFileName);
+		op_result = MoveFileExW(wcsFileName, wcsNewFileName, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 		gf_free(wcsFileName);
 		gf_free(wcsNewFileName);
 		if ( op_result == 0 )
@@ -951,9 +951,8 @@ GF_Err gf_enum_directory(const char *dir, Bool enum_directory, gf_enum_dir_item 
 
 		file_info.size = st.st_size;
 
-		struct tm _t = * gf_gmtime(& st.st_mtime);
-		file_info.last_modified = mktime(&_t);
-		file_info.last_modified *= 1000000;
+		//st_mtime is already UTC seconds, convert directly, as gf_file_modification_time does
+		file_info.last_modified = (u64) st.st_mtime * 1000000;
 #if defined(__DARWIN__) || defined(__APPLE__) || defined(GPAC_CONFIG_IOS)
 		file_info.last_modified += st.st_mtimespec.tv_nsec / 1000;
 #elif defined(GPAC_HAS_MTIM_NSEC)

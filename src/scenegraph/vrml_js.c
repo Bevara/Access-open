@@ -2317,7 +2317,10 @@ static JSValue array_getElement(JSContext *c, JSValueConst obj, JSAtom atom, JSV
 			if (!f_ptr) {
 				ret = GF_JS_EXCEPTION(c);
 			} else if (f_ptr->field.fieldType==GF_SG_VRML_MFNODE) {
-				ret = JS_NewInt32(c, gf_node_list_get_count(*(GF_ChildNodeItem **)f_ptr->field.far_ptr) );
+				if (!f_ptr->field.far_ptr)
+					ret = GF_JS_EXCEPTION(c);
+				else
+					ret = JS_NewInt32(c, gf_node_list_get_count(*(GF_ChildNodeItem **)f_ptr->field.far_ptr) );
 			} else {
 				ret = JS_NewInt32(c, f_ptr->mfvals_count);
 			}
@@ -2853,16 +2856,16 @@ static void field_gc_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_fun
 
 #define SETUP_JSCLASS_BASIC(_class, _name) \
 	/*classes are global to runtime*/\
-	if (!_class.class_id) {\
-		JS_NewClassID(&(_class.class_id)); \
+	if (!JS_IsRegisteredClass(js_runtime, _class.class_id)) {\
+		GF_NewClassID(&(_class.class_id)); \
 		_class.class.class_name = _name; \
 		JS_NewClass(js_runtime, _class.class_id, &(_class.class));\
 	}\
 
 #define SETUP_JSCLASS(_class, _name, _proto_funcs, _construct, _finalize, _exotic) \
 	/*classes are global to runtime*/\
-	if (!_class.class_id) {\
-		JS_NewClassID(&(_class.class_id)); \
+	if (!JS_IsRegisteredClass(js_runtime, _class.class_id)) {\
+		GF_NewClassID(&(_class.class_id)); \
 		_class.class.class_name = _name; \
 		_class.class.finalizer = _finalize;\
 		_class.class.exotic = _exotic;\

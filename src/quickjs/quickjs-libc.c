@@ -94,7 +94,9 @@ typedef void (*sighandler_t)(int sig_num);
 #endif
 
 #include <BaseTsd.h>
+#ifndef _SSIZE_T_DEFINED
 typedef SSIZE_T ssize_t;
+#endif
 
 #if !defined(S_IFIFO)
 #define S_IFIFO _S_IFIFO                     /* Pipe */
@@ -117,6 +119,7 @@ typedef SSIZE_T ssize_t;
 
 
 #ifndef GPAC_DISABLE_QJS_LIBC
+#include "../scenegraph/qjs_common.h"
 
 /* enable the os.Worker API. We rely on GF_Thread */
 #ifndef GPAC_DISABLE_THREADS
@@ -1790,9 +1793,11 @@ static int js_std_init(JSContext *ctx, JSModuleDef *m)
 
     /* FILE class */
     /* the class ID is created once */
-    JS_NewClassID(&js_std_file_class_id);
-    /* the class is created once per runtime */
-    JS_NewClass(JS_GetRuntime(ctx), js_std_file_class_id, &js_std_file_class);
+    if (!JS_IsRegisteredClass(JS_GetRuntime(ctx), js_std_file_class_id)) {
+		GF_NewClassID(&js_std_file_class_id);
+		/* the class is created once per runtime */
+		JS_NewClass(JS_GetRuntime(ctx), js_std_file_class_id, &js_std_file_class);
+    }
     proto = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, proto, js_std_file_proto_funcs,
                                countof(js_std_file_proto_funcs));
@@ -4474,8 +4479,10 @@ static int js_os_init(JSContext *ctx, JSModuleDef *m)
         JSThreadState *ts = JS_GetRuntimeOpaque(rt);
         JSValue proto, obj;
         /* Worker class */
-        JS_NewClassID(&js_worker_class_id);
-        JS_NewClass(JS_GetRuntime(ctx), js_worker_class_id, &js_worker_class);
+        if (!JS_IsRegisteredClass(JS_GetRuntime(ctx), js_worker_class_id)) {
+			GF_NewClassID(&js_worker_class_id);
+			JS_NewClass(JS_GetRuntime(ctx), js_worker_class_id, &js_worker_class);
+        }
         proto = JS_NewObject(ctx);
         JS_SetPropertyFunctionList(ctx, proto, js_worker_proto_funcs, countof(js_worker_proto_funcs));
 

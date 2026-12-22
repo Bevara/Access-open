@@ -105,9 +105,11 @@ GF_Err gf_sg_proto_del(GF_Proto *proto)
 	s32 i;
 
 	if (!proto) return GF_OK;
-	i = gf_list_del_item(proto->parent_graph->protos, proto);
-	if (i<0) {
-		gf_list_del_item(proto->parent_graph->unregistered_protos, proto);
+	if (proto->parent_graph) {
+		i = gf_list_del_item(proto->parent_graph->protos, proto);
+		if (i<0) {
+			gf_list_del_item(proto->parent_graph->unregistered_protos, proto);
+		}
 	}
 	if (proto->userpriv && proto->OnDelete) proto->OnDelete(proto->userpriv);
 
@@ -439,10 +441,10 @@ GF_Node *gf_vrml_node_clone(GF_SceneGraph *inScene, GF_Node *orig, GF_Node *clon
 
 	/*copy each field*/
 	for (i=0; i<count; i++) {
-		gf_node_get_field(orig, i, &field_orig);
+		if (gf_node_get_field(orig, i, &field_orig) != GF_OK || !field_orig.far_ptr) continue;
 
 		/*get target ptr*/
-		gf_node_get_field(node, i, &field);
+		if (gf_node_get_field(node, i, &field) != GF_OK || !field.far_ptr) continue;
 
 		gf_assert(field.eventType==field_orig.eventType);
 		gf_assert(field.fieldType==field_orig.fieldType);

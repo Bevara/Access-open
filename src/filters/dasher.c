@@ -507,6 +507,8 @@ typedef struct _dash_stream
 	u64 seek_to_pck;
 	u64 ts_offset;
 	u32 nb_repeat;
+	//set when reloading context with keep_ts, triggers a strict timeline continuity check on the first packet
+	Bool ts_check_reload;
 
 	Bool splitable;
 	u32 loop_state;
@@ -1718,7 +1720,7 @@ static GF_Err dasher_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is
 							// ETSI TS 103 190-2 V1.2.1 (2018-02) E.10.10 b_presentation_channel_coded indicates if the presentation is channel-based (1) or object-based (0)
 							if (p->b_presentation_channel_coded == 1) {
 								ds->ac4_content_type = AC4_CHANNEL_BASED_CONTENT;
-								if (p->dsi_presentation_ch_mode == 15 ||
+								if (p->immersive_audio_indicator || p->dsi_presentation_ch_mode == 15 ||
 									(p->dsi_presentation_ch_mode >= 11 && p->dsi_presentation_ch_mode <= 14 && p->pres_top_channel_pairs > 0)) {
 									ds->ac4_content_type = AC4_CHANNEL_BASED_IMMERSIVE_CONTENT;
 								}
@@ -2182,6 +2184,8 @@ static GF_Err dasher_update_mpd(GF_DasherCtx *ctx)
 		while ((p=gf_list_enum(ctx->mpd->periods, &i))) {
 			u32 j=0;
 			GF_MPD_AdaptationSet *as;
+			//period may have been hidden from manifest when all its segments expired
+			p->skip_serialize = GF_FALSE;
 			while ((as=gf_list_enum(p->adaptation_sets, &j))) {
 				u32 k=0;
 				if (as->segment_template) as->segment_template->tsb_first_entry = 0;
@@ -5490,6 +5494,18 @@ static void send_file_delete(GF_DasherCtx *ctx, GF_DashStream *ds, const char *f
 	gf_filter_pid_send_event(ds->opid, &anevt);
 }
 
+static void dasher_set_tsb_first_entry(GF_MPD_Representation *rep, GF_MPD_AdaptationSet *owned_set, u32 state_idx)
+{
+	rep->tsb_first_entry = state_idx;
+	if (rep->segment_template) rep->segment_template->tsb_first_entry = state_idx;
+	if (rep->segment_list) rep->segment_list->tsb_first_entry = state_idx;
+
+	if (owned_set) {
+		if (owned_set->segment_template) owned_set->segment_template->tsb_first_entry = state_idx;
+		if (owned_set->segment_list) owned_set->segment_list->tsb_first_entry = state_idx;
+	}
+}
+
 static void dasher_purge_rep(GF_DasherCtx *ctx, GF_MPD_Representation *rep, GF_MPD_AdaptationSet *owned_set, u32 mpd_timescale, Double max_ptime, GF_DashStream *active_ds)
 {
 	//get a target for file delete events
@@ -5497,35 +5513,37 @@ static void dasher_purge_rep(GF_DasherCtx *ctx, GF_MPD_Representation *rep, GF_M
 	if (!target_ds)
 		target_ds = gf_list_get(ctx->current_period->streams, 0);
 
-	rep->tsb_first_entry = 0;
+	dasher_set_tsb_first_entry(rep, owned_set, 0);
 	u32 state_idx=0;
 	while (1) {
-		Double time, dur;
+		Double time=0, dur=0;
 		Bool seg_url_found = GF_FALSE;
 		Bool has_seg_list = GF_FALSE;
+		Bool keep_seg = GF_FALSE;
 		GF_DASH_SegmentContext *sctx = gf_list_get(rep->state_seg_list, state_idx);
-		if (!sctx) break;
+		if (!sctx) {
+			keep_seg = GF_TRUE;
+		}
 		/*not yet flushed*/
-		if (active_ds && gf_list_find(active_ds->pending_segment_states, sctx)>=0) break;
-		time = (Double) sctx->time;
-		time /= mpd_timescale;
-		dur = (Double) sctx->dur;
-		dur /= mpd_timescale;
-		if (time + dur >= max_ptime) {
-			if (ctx->keep_segs) {
-				rep->tsb_first_entry = state_idx;
-
-				if (rep->segment_template) rep->segment_template->tsb_first_entry = state_idx;
-				if (rep->segment_list) rep->segment_list->tsb_first_entry = state_idx;
-
-				if (owned_set) {
-					if (owned_set->segment_template) owned_set->segment_template->tsb_first_entry = state_idx;
-					if (owned_set->segment_list) owned_set->segment_list->tsb_first_entry = state_idx;
-				}
-			}
+		else if (active_ds && gf_list_find(active_ds->pending_segment_states, sctx)>=0) {
+			keep_seg = GF_TRUE;
+		} else {
+			time = (Double) sctx->time;
+			time /= mpd_timescale;
+			dur = (Double) sctx->dur;
+			dur /= mpd_timescale;
+			if (time + dur >= max_ptime)
+				keep_seg = GF_TRUE;
+		}
+		//end of list or first segment to keep: remember the first entry still in the timeshift buffer
+		//this must also be done when all segments have expired (end of list), otherwise the manifest
+		//would re-advertise all expired segments with keep_segs - cf #4004
+		if (keep_seg) {
+			if (ctx->keep_segs)
+				dasher_set_tsb_first_entry(rep, owned_set, state_idx);
 			break;
 		}
-		//we found our first segment
+		//segment expired but we keep segments: hide it from manifest serialization and check next one
 
 		if (ctx->keep_segs) {
 			state_idx++;
@@ -5667,7 +5685,8 @@ static void dasher_purge_segments(GF_DasherCtx *ctx, u64 *period_dur)
 
 				dasher_purge_rep(ctx, rep, set, mpd_timescale, max_ptime, NULL);
 
-				if (gf_list_count(rep->state_seg_list))
+				//with keep_segs, expired segment contexts are kept in the list but are no longer serializable
+				if (gf_list_count(rep->state_seg_list) > (ctx->keep_segs ? rep->tsb_first_entry : 0))
 					period_empty = GF_FALSE;
 			}
 		}
@@ -5703,10 +5722,13 @@ static void dasher_purge_segments(GF_DasherCtx *ctx, u64 *period_dur)
 		if (max_rem_dur < ds->dur_purged*1000) max_rem_dur = (u64) (ds->dur_purged * 1000);
 		//final flush to static of live session: update start number
 		if (ctx->dmode!=GF_MPD_TYPE_DYNAMIC) {
+			//don't update an unset start number ((u32)-1), it would wrap around and be serialized
 			if (ds->owns_set && ds->set && ds->set->segment_template) {
-				ds->set->segment_template->start_number += ds->nb_segments_purged;
+				if (ds->set->segment_template->start_number != (u32) -1)
+					ds->set->segment_template->start_number += ds->nb_segments_purged;
 			} else if (ds->rep && ds->rep->segment_template) {
-				ds->rep->segment_template->start_number += ds->nb_segments_purged;
+				if (ds->rep->segment_template->start_number != (u32) -1)
+					ds->rep->segment_template->start_number += ds->nb_segments_purged;
 			}
 			ds->nb_segments_purged = 0;
 		}
@@ -5995,6 +6017,7 @@ static void dasher_forward_mpd(GF_DasherCtx *ctx, const char *manifest)
 	GF_MPD *mpd = gf_mpd_new();
 	GF_List *recompute_sets = NULL;
 	GF_DOMParser *dom = gf_xml_dom_new();
+	//only UTF8 allowed (comes from gpac GF_PropString)
 	GF_Err e = gf_xml_dom_parse_string(dom, (char *)manifest);
 	if (e) goto err_exit;
 
@@ -6742,6 +6765,7 @@ static void dasher_reset_stream(GF_Filter *filter, GF_DashStream *ds, Bool is_de
 	ds->moof_sn = 0;
 	ds->seg_done = 0;
 	ds->last_dts = 0;
+	ds->ts_check_reload = GF_FALSE;
 	ds->subdur_done = 0;
 	if (ds->packet_queue) {
 		while (gf_list_count(ds->packet_queue)) {
@@ -7141,9 +7165,21 @@ static GF_Err dasher_reload_context(GF_Filter *filter, GF_DasherCtx *ctx)
 			ds->first_dts = rep->dasher_ctx->first_dts;
 			ds->ts_offset = rep->dasher_ctx->ts_offset;
 			ds->est_next_dts = rep->dasher_ctx->est_next_dts;
+			//with keep_ts, timestamps are trusted to continue the previous timeline: seed last_dts with the
+			//estimated next DTS so that time discontinuity detection (cf td_detect) also operates across context
+			//reloads, and flag a strict continuity check on the first packet - any backward DTS means the new
+			//input overlaps the already published timeline
+			if (ctx->keep_ts && ctx->td_detect && ds->est_next_dts) {
+				ds->last_dts = ds->est_next_dts;
+				ds->ts_check_reload = GF_TRUE;
+			}
 			ds->mpd_timescale = rep->dasher_ctx->mpd_timescale;
 			ds->cumulated_dur = (u64) (rep->dasher_ctx->cumulated_dur * ds->timescale);
 			ds->cumulated_subdur = rep->dasher_ctx->cumulated_subdur;
+			//seed max period duration with the reloaded timeline end, otherwise the period duration collapses
+			//to 0 if the period ends before any new packet is processed (e.g. period switch at first packet)
+			if (ds->est_next_dts && ds->timescale)
+				ds->max_period_dur = ds->current_max_period_dur = gf_timestamp_rescale(ds->est_next_dts, ds->timescale, 1000);
 			ds->rep_init = GF_TRUE;
 			ds->subdur_done = rep->dasher_ctx->subdur_forced ? GF_TRUE : GF_FALSE;
 			ds->subdur_forced_use_period_dur = 0;
@@ -9202,6 +9238,131 @@ u64 dasher_translate_cts(GF_DashStream *ds, u64 cts)
 	return cts;
 }
 
+/* An SCTE section carries 33-bit source PTS in 90 kHz ticks. Unlike an MPD
+ * segment timestamp, this is not yet relative to a representation's CTS
+ * origin. Translate using the SAME function as the media packets. */
+static u64 dasher_scte35_translate_event(u64 scte_pts90k, u32 source_timescale,
+        u64 first_cts, u64 first_dts, s64 pts_minus_cts, u64 ts_offset,
+        Bool cues, u32 mpd_timescale)
+{
+    u64 cts;
+    if (!source_timescale || !mpd_timescale) return 0;
+    cts = gf_timestamp_rescale(scte_pts90k, 90000, source_timescale);
+    cts += ts_offset;
+    if (cues) {
+        cts = cts < first_cts ? 0 : cts - first_cts;
+    } else if (cts < first_dts) {
+        cts = 0;
+    } else if (pts_minus_cts < 0) {
+        if ((s64)(cts - first_dts) >= -pts_minus_cts)
+            cts = cts - first_dts + pts_minus_cts;
+        else
+            cts = 0;
+    } else if (cts < first_cts) {
+        cts = 0;
+    } else {
+        cts -= first_cts;
+    }
+    return gf_timestamp_rescale(cts, source_timescale, mpd_timescale);
+}
+
+/* A transition is placed on the first ACTUAL segment start at/after the
+ * event. In particular it never belongs to the segment being closed. */
+static Bool dasher_scte35_transition_at_segment(u64 event_in_mpd,
+        u64 segment_start, Bool has_predecessor, u64 previous_start)
+{
+    return (segment_start >= event_in_mpd)
+        && (!has_predecessor || previous_start < event_in_mpd);
+}
+
+static GF_Err dasher_scte35_map_one_event(GF_DashStream *ds,
+    GF_MPD_EventStream *es, GF_MPD_EventStreamEntry *evt,
+    GF_DASH_SegmentContext *sctx, GF_DASH_SegmentContext *prev)
+{
+    u32 j;
+    u64 event_start, end90k;
+    GF_DASH_SegmentEventAssociation *assoc;
+    if (!ds->rep_init || !ds->timescale || !ds->mpd_timescale
+        || evt->presentation_time < 0 || !es->timescale || !sctx->event_associations)
+        return GF_OK;
+    /* The SCTE parser returns 90k timestamps, regardless of packet scale. */
+    event_start = dasher_scte35_translate_event((u64)evt->presentation_time,
+        ds->timescale, ds->first_cts, ds->first_dts,
+        ds->pts_minus_cts, ds->ts_offset, ds->cues ? GF_TRUE : GF_FALSE,
+        ds->mpd_timescale);
+
+    for (j=0; j<2; j++) {
+        u64 stamp = event_start;
+        u32 boundary = GF_DASH_SEGMENT_EVENT_START;
+        u32 k=0;
+        if (j) {
+            /* A missing/unknown break duration has no synthesized return. */
+            if (!evt->duration || evt->duration == (u32)-1) break;
+            end90k = (u64)evt->presentation_time + evt->duration;
+            stamp = dasher_scte35_translate_event(end90k, ds->timescale,
+                ds->first_cts, ds->first_dts, ds->pts_minus_cts,
+                ds->ts_offset, ds->cues ? GF_TRUE : GF_FALSE, ds->mpd_timescale);
+            boundary = GF_DASH_SEGMENT_EVENT_END;
+        }
+        if (!dasher_scte35_transition_at_segment(stamp, sctx->time,
+                prev ? GF_TRUE : GF_FALSE, prev ? prev->time : 0))
+            continue;
+        while ((assoc = gf_list_enum(sctx->event_associations, &k))) {
+            if (assoc->boundary_type == boundary && assoc->id == evt->id
+                && assoc->presentation_time == evt->presentation_time
+                && !strcmp(assoc->scheme_id_uri, es->scheme_id_uri))
+                break;
+        }
+        if (!assoc) {
+            GF_Err e = gf_dash_segment_event_association_add(sctx,
+                es->scheme_id_uri, evt->presentation_time, evt->id, boundary);
+            if (e) return e;
+        }
+    }
+    return GF_OK;
+}
+
+static GF_Err dasher_scte35_reconcile_segment(GF_DashStream *ds,
+    GF_DASH_SegmentContext *seg, GF_DASH_SegmentContext *prev)
+{
+    GF_MPD_EventStream *es;
+    u32 i=0;
+    if (!ds->period || !ds->period->period || !ds->period->period->event_streams)
+        return GF_OK;
+    while ((es = gf_list_enum(ds->period->period->event_streams, &i))) {
+        GF_MPD_EventStreamEntry *evt;
+        u32 j=0;
+        if (!es->scheme_id_uri || strcmp(es->scheme_id_uri, GF_SCTE35_SCHEME_URI_OUTBAND))
+            continue;
+        while ((evt=gf_list_enum(es->entries, &j))) {
+            GF_Err e=dasher_scte35_map_one_event(ds, es, evt, seg, prev);
+            if (e) return e;
+        }
+    }
+    return GF_OK;
+}
+
+/* A section may arrive after another PID has created its segment context.
+ * Reconcile retained boundaries when the Period first sees that event.
+ * The association is idempotent and survives later manifest rewrites. */
+static GF_Err dasher_scte35_reconcile_period(GF_DasherCtx *ctx)
+{
+    u32 i=0;
+    GF_DashStream *ds;
+    if (!ctx->current_period) return GF_OK;
+    while ((ds = gf_list_enum(ctx->current_period->streams, &i))) {
+        u32 j=0;
+        GF_DASH_SegmentContext *seg, *prev=NULL;
+        if (!ds->rep || !ds->rep->state_seg_list || ds->muxed_base) continue;
+        while ((seg=gf_list_enum(ds->rep->state_seg_list, &j))) {
+            GF_Err e=dasher_scte35_reconcile_segment(ds, seg, prev);
+            if (e) return e;
+            prev=seg;
+        }
+    }
+    return GF_OK;
+}
+
 static void dasher_mark_segment_start(GF_DasherCtx *ctx, GF_DashStream *ds, GF_FilterPacket *pck, GF_FilterPacket *in_pck)
 {
 	Bool no_concat;
@@ -9402,6 +9563,22 @@ static void dasher_mark_segment_start(GF_DasherCtx *ctx, GF_DashStream *ds, GF_F
 		if (!seg_state) return;
 		seg_state->time = ds->seg_start_time;
 		seg_state->seg_num = ds->seg_number;
+		if (ctx->do_m3u8 && (ctx->scte35 == SCTE35_ALL
+		    || ctx->scte35 == SCTE35_DASH_AUTO || ctx->scte35 == SCTE35_DASH_XML_BIN)) {
+			GF_DASH_SegmentContext *prev = gf_list_last(ds->rep->state_seg_list);
+			seg_state->event_associations = gf_list_new();
+			if (!seg_state->event_associations) {
+				gf_free(seg_state);
+				ctx->in_error = GF_TRUE;
+				return;
+			}
+			if (dasher_scte35_reconcile_segment(ds, seg_state, prev)) {
+				gf_dash_segment_event_associations_del(seg_state);
+				gf_free(seg_state);
+				ctx->in_error = GF_TRUE;
+				return;
+			}
+		}
 		if (ctx->llhls) seg_state->llhls_mode = ctx->llhls;
 		else if (ds->set->ssr_mode) seg_state->llhls_mode = GF_DASH_LL_HLS_BRSF;
 		ds->current_seg_state = seg_state;
@@ -10123,7 +10300,7 @@ static void dasher_set_pto(GF_DashStream *ds, u64 pto_adj)
 	}
 }
 
-GF_STATIC Bool dasher_scte35_boundary_due(u64 packet_cts, u32 packet_timescale, u32 sap_type, u64 boundary_time)
+static Bool dasher_scte35_boundary_due(u64 packet_cts, u32 packet_timescale, u32 sap_type, u64 boundary_time)
 {
 	if (!sap_type || !packet_timescale) return GF_FALSE;
 	return gf_timestamp_greater_or_equal(packet_cts, packet_timescale, boundary_time, 90000);
@@ -10173,7 +10350,7 @@ static GF_Err dasher_scte35_insert_cut(GF_List *cuts, DasherSctePendingCut *cut)
 
 /* Do not treat a second transmission of an already-consumed event as a new
  * splice. Identity is (event ID, source presentation time), per rendition. */
-GF_STATIC GF_Err dasher_scte35_schedule_boundary(Bool needs_idr, u32 stream_type,
+static GF_Err dasher_scte35_schedule_boundary(Bool needs_idr, u32 stream_type,
 	u32 event_id, u64 splice_time, u64 duration, u64 completed_cut,
 	GF_List **pending, GF_List **seen)
 {
@@ -10228,7 +10405,7 @@ GF_STATIC GF_Err dasher_scte35_schedule_boundary(Bool needs_idr, u32 stream_type
 /* Completed live events must not accumulate for the channel lifetime. Once
  * all planned cuts are past, remember only the monotonic serviced watermark:
  * it also rejects stale retransmissions after their per-event key is freed. */
-GF_STATIC void dasher_scte35_prune_seen(GF_List *seen, u64 completed_cut)
+static void dasher_scte35_prune_seen(GF_List *seen, u64 completed_cut)
 {
 	u32 i=0;
 	if (!seen) return;
@@ -10240,7 +10417,7 @@ GF_STATIC void dasher_scte35_prune_seen(GF_List *seen, u64 completed_cut)
 	}
 }
 
-GF_STATIC Bool dasher_scte35_next_cut(GF_List *pending, u64 *time)
+static Bool dasher_scte35_next_cut(GF_List *pending, u64 *time)
 {
 	DasherSctePendingCut *cut = pending ? gf_list_get(pending, 0) : NULL;
 	if (!cut) return GF_FALSE;
@@ -10250,7 +10427,7 @@ GF_STATIC Bool dasher_scte35_next_cut(GF_List *pending, u64 *time)
 
 /* A single RAP may satisfy several pending transitions: consume all due
  * times but create at most one segment cut at that physical boundary. */
-GF_STATIC Bool dasher_scte35_consume_due(GF_List *pending, u64 cts, u32 timescale, u32 sap_type)
+static Bool dasher_scte35_consume_due(GF_List *pending, u64 cts, u32 timescale, u32 sap_type)
 {
 	Bool had_due = GF_FALSE;
 	u64 when;
@@ -10306,7 +10483,7 @@ static void dasher_ssai_trim(GF_DasherCtx *ctx)
 }
 
 /* A cut belongs to the presentation clock, not a segment number. */
-GF_STATIC Bool dasher_ssai_boundary_reached(u64 source_cts, u32 timescale, u64 cut90k)
+static Bool dasher_ssai_boundary_reached(u64 source_cts, u32 timescale, u64 cut90k)
 {
     return gf_timestamp_greater_or_equal(source_cts, timescale, cut90k, 90000);
 }
@@ -10402,13 +10579,16 @@ static GF_Err dasher_handle_scte35(GF_DasherCtx *ctx, GF_FilterPacket *pck, GF_D
 
 			if (!found) {
 				evt->duration = (u32)dur;
-				es->timescale = gf_filter_pck_get_timescale(pck);
+				/* Raw SCTE-35 splice_time and break_duration use 90 kHz. */
+				es->timescale = 90000;
 				evt->message = gf_malloc(size);
 				if (!evt->message) goto fail;
 				memcpy(evt->message, data, size);
 				evt->message_size = size;
 				gf_list_add(es->entries, evt);
-				return GF_OK;
+				/* Audio or another rendition may already have reached this
+				 * boundary before the section arrived on the video PID. */
+				return dasher_scte35_reconcile_period(ctx);
 			}
 		}
 
@@ -11013,11 +11193,19 @@ static GF_Err dasher_process(GF_Filter *filter)
 			//check time discontinuities not explicitely signaled
 			if (ds->last_dts && ctx->td_detect) {
 				Bool is_disc = GF_FALSE;
+				Bool strict_check = ds->ts_check_reload;
+				ds->ts_check_reload = GF_FALSE;
 				s64 diff = gf_timestamp_rescale_signed((s64) dts - (s64) ds->last_dts, ds->timescale, 1000);
 				if (diff<0) {
 					//some sources could have unreliable DTS assigned from CTS, checking for neg is not enough
 					if (-diff > 1000*ctx->td_detect)
 						is_disc = GF_TRUE;
+					//first packet after a context reload with keep_ts: last_dts is the estimated next DTS,
+					//any backward DTS means the new input overlaps the previously published timeline
+					else if (strict_check) {
+						is_disc = GF_TRUE;
+						GF_LOG(GF_LOG_WARNING, GF_LOG_DASH, ("[Dasher] PID %s: `keep_ts` set but new input does not continue the previous timeline (DTS "LLU" vs expected "LLU") - forcing new period\n", gf_filter_pid_get_name(ds->ipid), dts, ds->last_dts));
+					}
 				} else if (ctx->td_detect) {
 					if  (diff > 1000*ctx->td_detect) {
 						//stream is AV, introduce a time discontinuity
@@ -12861,7 +13049,7 @@ static const GF_FilterArgs DasherArgs[] =
 	{ OFFS(force_flush), "deprecated - use sflush instead", GF_PROP_BOOL, "false", NULL, GF_FS_ARG_HINT_HIDE},
 	{ OFFS(base64), "embed init segments in manifests as base64", GF_PROP_BOOL, "false", NULL, GF_FS_ARG_HINT_ADVANCED},
 	{ OFFS(td_limit), "number of seconds below which a time discontinuity is considered normal (eg loss) - 0 disables checking", GF_PROP_UINT, "5", NULL, GF_FS_ARG_HINT_EXPERT},
-	{ OFFS(td_detect), "number of seconds between DTS above which a discontinuity is triggered - 0 disables checking", GF_PROP_UINT, "5", NULL, GF_FS_ARG_HINT_EXPERT},
+	{ OFFS(td_detect), "number of seconds between DTS above which a discontinuity is triggered - 0 disables checking (may produce non-compliant streams)", GF_PROP_UINT, "5", NULL, GF_FS_ARG_HINT_EXPERT},
 	{ OFFS(sigfo), "use fragment offsets if available when generating index (implicit if sigfrag is used)", GF_PROP_BOOL, NULL, NULL, GF_FS_ARG_HINT_ADVANCED},
 	{0}
 };
@@ -13122,6 +13310,8 @@ GF_FilterRegister DasherRegister = {
 "This will generate all dash segments for `SRC` without looping/closing the period at end of input. Timestamps in the second call will be rewritten to be contiguous with timestamp at end of first call.\n"
 "EX gpac -i SRC1 -o dash.mpd:segdur=2:state=CTX:sflush=end:keep_ts && gpac -i SRC2 -o dash.mpd:segdur=2:state=CTX:sflush=end:keep_ts\n"
 "This will generate all dash segments for `SRC1` without looping/closing the period at end of input, then for `SRC2`. Timestamps of the sources will not be rewritten.\n"
+"\n"
+"If [-keep_ts]() is set but the new input does not continue the previous timeline, timestamps are not rewritten and a new period is created, as for in-session time discontinuities. Setting [-td_detect]() to 0 disables this detection.\n"
 "\n"
 "Note: The default behaviour of MP4Box `-dash-ctx` option is to set the [-loop]() to true.\n"
 "\n"

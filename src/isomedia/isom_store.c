@@ -386,7 +386,8 @@ GF_Err gf_isom_write_compressed_box(GF_ISOFile *mov, GF_Box *root_box, u32 repl_
 		*box_csize = (u32) root_box->size;
 
 	gf_bs_get_content(comp_bs, &box_data, &box_size);
-	gf_gz_compress_payload_ex(&box_data, box_size, &comp_size, use_cmov ? 0 : 8, GF_FALSE, NULL, GF_FALSE);
+	/* QT cmov stays zlib-framed (Apple dcom 'zlib'); ISOM compressed boxes use raw DEFLATE (RFC 1951) */
+	gf_gz_compress_payload_ex(&box_data, box_size, &comp_size, use_cmov ? 0 : 8, GF_FALSE, NULL, use_cmov ? GF_COMP_ZLIB : GF_COMP_RAW);
 	if ((mov->compress_flags & GF_ISOM_COMP_FORCE_ALL) || (comp_size + COMP_BOX_COST_BYTES < box_size)) {
 		if (bs) {
 			if (use_cmov) {
@@ -570,7 +571,7 @@ u64 GetMoovAndMetaSize(GF_ISOFile *movie, GF_List *writers)
 		}
 
 		gf_bs_get_content(bs, &box_data, &box_size);
-		gf_gz_compress_payload_ex(&box_data, box_size, &osize, 0, GF_FALSE, NULL, GF_FALSE);
+		gf_gz_compress_payload_ex(&box_data, box_size, &osize, 0, GF_FALSE, NULL, GF_COMP_ZLIB);
 		gf_free(box_data);
 		gf_bs_del(bs);
 		return osize + 8 + 8 + 12 + 12;
@@ -654,7 +655,9 @@ void update_writer_constant_dur(GF_ISOFile *movie, TrackWriter *tkw, GF_StscEntr
 	u64 chunk_dur;
 	u32 nb_in_run;
 	u32 samp_idx_in_chunk, nb_samp_left_in_src_chunk;
-	if (!tkw->constant_dur) return;
+	//only check if constant dur is used and we want at least 2 samples per chunk - cf #4043
+	if (!tkw->constant_dur || (stsc_ent->samplesPerChunk <= 1))
+		return;
 
 	samp_idx_in_chunk = tkw->sampleNumber - tkw->stbl->SampleToChunk->firstSampleInCurrentChunk;
 	nb_samp_left_in_src_chunk = stsc_ent->samplesPerChunk - samp_idx_in_chunk;
@@ -1168,18 +1171,20 @@ static GF_Err UpdateOffsets(GF_ISOFile *movie, GF_List *writers, Bool use_pad, B
 		finalSize += movie->padding;
 
 	//new size changed, we moved to 64 bit offsets
-	if (firstSize < finalSize) {
+	//shifting by the growth can push more tracks past 0xFFFFFFFF, and their move to co64 grows the moov again:
+	//repeat until the size is stable. Every growth (co64, 64-bit iloc offsets, 64-bit moov size) is one-way, so this ends.
+	while (firstSize < finalSize) {
 		u64 finalOffset = finalSize;
 		if (offset_mdat)
 			finalOffset += 8 + (movie->mdat->dataSize > 0xFFFFFFFF ? 8 : 0);
 
 		if (use_cmov) finalOffset += CMOV_DEFAULT_PAD+8;
 
-		//OK, now we're sure about the final size.
 		//we don't need to re-emulate, as the only thing that changed is the offset
 		//so just shift the offset
 		e = ShiftOffset(movie, writers, finalOffset - offset);
 		if (e) return e;
+		offset = finalOffset;
 
 		//get real sample offsets for meta items
 		if (movie->meta) {
@@ -1187,9 +1192,11 @@ static GF_Err UpdateOffsets(GF_ISOFile *movie, GF_List *writers, Bool use_pad, B
 		}
 
 		firstSize = finalSize;
-		if (use_cmov) {
-			finalSize = GetMoovAndMetaSize(movie, writers);
-		}
+		finalSize = GetMoovAndMetaSize(movie, writers);
+		//a compressed moov's size also varies with its content: keep the single shift and let pad_cmov absorb the rest
+		if (use_cmov) break;
+		if (use_pad)
+			finalSize += movie->padding;
 	}
 	//new size different from first size, happens when compressing the moov
 	if (firstSize != finalSize) {
@@ -2577,6 +2584,11 @@ GF_Err WriteToFile(GF_ISOFile *movie, Bool for_fragments)
 	if (movie->openMode == GF_ISOM_OPEN_WRITE) {
 		if (movie->fileName && !strcmp(movie->fileName, "_gpac_isobmff_redirect")) {
 			GF_BitStream *bs, *moov_bs=NULL;
+			if (!for_fragments) {
+				//flush capture mode to make sure the output callback bitstream is installed even if no sample was added
+				e = FlushCaptureMode(movie);
+				if (e) return e;
+			}
 			u64 mdat_end = gf_bs_get_position(movie->editFileMap->bs);
 			u64 mdat_start = movie->mdat->bsOffset;
 			u64 mdat_size = mdat_end - mdat_start;
