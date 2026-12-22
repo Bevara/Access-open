@@ -623,6 +623,17 @@ GF_Err gf_sm_load_string(GF_SceneLoader *load, const char *str, u32 byte_len, Bo
 	return e;
 }
 
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+/*see scene_manager.h*/
+GF_Err gf_sm_load_string_nolen(GF_SceneLoader *load, const char *str, Bool do_clean) __asm__("gf_sm_load_string");
+
+GF_EXPORT
+GF_Err gf_sm_load_string_nolen(GF_SceneLoader *load, const char *str, Bool do_clean)
+{
+	return gf_sm_load_string(load, str, 0, do_clean);
+}
+#endif
+
 
 /*initializes the context loader*/
 GF_EXPORT
