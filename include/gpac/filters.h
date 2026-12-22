@@ -406,6 +406,70 @@ u32 gf_fs_filters_registers_count(GF_FilterSession *session);
 */
 const GF_FilterRegister *gf_fs_get_filter_register(GF_FilterSession *session, u32 idx);
 
+/*! Callback for deferred resolution, called when no chain of registered filters connects a PID
+
+The callback may only inspect the PID and the session: the filter list is locked, and no filter can be registered from it.
+\param udta opaque passed to \ref gf_fs_set_unresolved_callback
+\param pid the PID not connected
+\param pid_id identifier of the PID, the same for all requests on this PID
+\param request identifier of the request, to pass to \ref gf_fs_defer_done
+\return GF_TRUE if the application looks for a filter and will call \ref gf_fs_defer_done, GF_FALSE to let the PID fail
+*/
+typedef Bool (*gf_fs_on_unresolved_pid)(void *udta, GF_FilterPid *pid, u32 pid_id, u32 request);
+
+/*! Enables deferred resolution of the filter graph.
+
+By default a PID for which no filter chain is found is ended. With deferred resolution, it is suspended instead: its packets are kept,
+its filter is no longer called and the session does not end, until the application, having registered the missing filters
+with \ref gf_fs_add_filter_register, calls \ref gf_fs_defer_done.
+\param session filter session
+\param on_unresolved callback function, NULL to disable deferred resolution
+\param udta opaque passed to the callback
+*/
+void gf_fs_set_unresolved_callback(GF_FilterSession *session, gf_fs_on_unresolved_pid on_unresolved, void *udta);
+
+/*! Resumes a PID suspended by deferred resolution.
+
+This function shall not be called while \ref gf_fs_run is running.
+\param session filter session
+\param request identifier of the request, as given to the callback
+\param filter_name name of a registered filter accepting the PID. If no complete chain to the destination exists, the PID is connected
+to this filter only, and the next filters are searched once its output is known. "*" to search again among
+the filters registered since the PID was suspended, and ask again if there is still none. NULL if there is no filter for this PID, which then fails as usual
+\return GF_NOT_FOUND if the PID no longer waits for this request, GF_FILTER_NOT_FOUND if the filter is not registered,
+GF_NOT_SUPPORTED if it cannot be used for this PID (in both cases the PID remains suspended), GF_OK otherwise
+*/
+GF_Err gf_fs_defer_done(GF_FilterSession *session, u32 request, const char *filter_name);
+
+/*! Gets the number of PIDs suspended by deferred resolution
+\param session filter session
+\return number of PIDs
+*/
+u32 gf_fs_get_deferred_count(GF_FilterSession *session);
+
+/*! Describes a PID no filter accepts, for an application looking for a filter in a catalog.
+
+The description is a JSON object:
+- request, pid: identifiers given to the callback
+- name, from: name of the PID, and register name of its filter
+- extTrusted: false if the file extension shall not be used to select a filter that also declares MIME types
+- props: the properties, an array of [property, value], property being a 4CC as a number, or a name
+- refused: names of the filters which already refused this PID
+- dests: the filters it was to be connected to: name, encoder (codec ID if loaded as "c=CODEC", 0 otherwise) and caps
+- filters: the registered filters: name, priority, and caps unless the filter is only used when explicitly loaded
+
+caps is the array of capabilities, each an array [property, value, flags, priority], with null between two bundles.
+\param session filter session
+\param pid the PID, only valid in a \ref gf_fs_on_unresolved_pid callback
+\return the description, to free with gf_free, or NULL if error
+*/
+char *gf_fs_describe_unresolved(GF_FilterSession *session, GF_FilterPid *pid);
+
+/*! Gets the values of the constants used in the capabilities of filters (GF_PROP_PID_*, GF_STREAM_*, GF_CODECID_*, GF_PIXEL_*, GF_AUDIO_FMT_*)
+\return a JSON object associating each name to its value, to free with gf_free, or NULL if error
+*/
+char *gf_fs_get_cap_names();
+
 /*! Registers the test filters used for unit tests
 \param session filter session
 */

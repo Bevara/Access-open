@@ -535,7 +535,18 @@ struct __gf_filter_session
 	Bool check_props;
 
 	GF_List *additionnal_metrics;
+
+	//deferred resolution, see gf_fs_set_unresolved_callback
+	gf_fs_on_unresolved_pid on_unresolved;
+	void *on_unresolved_udta;
+	u32 last_defer_request, last_defer_pid;
+	//filters the pid being resolved was tested against, only valid during on_unresolved
+	GF_List *unresolved_dests;
 };
+
+//true if one of the output pids of the filter waits for a filter to be registered
+Bool gf_filter_has_deferred_pids(GF_Filter *filter);
+
 
 #ifdef GPAC_HAS_QJS
 void jsfs_on_filter_created(GF_Filter *new_filter);
@@ -1145,6 +1156,17 @@ struct __gf_filter_pid
 	u32 link_flags;
 	//identifier of pidinst the pid was detached from during a swap
 	u32 swap_id;
+
+	//deferred resolution, see gf_fs_set_unresolved_callback
+	//identifies the pid for the application, 0 until the first request
+	u32 defer_id;
+	//current request, only valid if defer_waiting
+	u32 defer_request;
+	Bool defer_waiting;
+	//no filter can be provided for this pid, use regular failure
+	Bool defer_exhausted;
+	//filter to connect to even though no complete chain is known yet
+	const GF_FilterRegister *defer_step;
 };
 
 

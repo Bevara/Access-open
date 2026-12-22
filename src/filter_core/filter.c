@@ -3194,6 +3194,13 @@ static void gf_filter_process_task(GF_FSTask *task)
 		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has been %s, skipping process\n", filter->name, filter->finalized ? "finalized" : "removed"));
 		return;
 	}
+	//deferred resolution: one of the output pids waits for a filter still to be loaded, do not produce packets nobody can take
+	if (filter->session->on_unresolved && !filter->session->in_final_flush && gf_filter_has_deferred_pids(filter)) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has unresolved pids, requeuing process\n", filter->name));
+		task->requeue_request = GF_TRUE;
+		task->schedule_next_time = gf_sys_clock_high_res() + 5000;
+		return;
+	}
 
 	if (filter->prevent_blocking) skip_block_mode = GF_TRUE;
 	else if (filter->in_eos_resume) skip_block_mode = GF_TRUE;

@@ -3871,6 +3871,7 @@ static GF_Filter *gf_filter_pid_resolve_link_internal(GF_FilterPid *pid, GF_Filt
 	char prefRegister[1001];
 	char szForceReg[20];
 	Bool reconfigurable_only;
+	Bool is_step = GF_FALSE;
 
 	if (!fsess->max_resolve_chain_len) return NULL;
 
@@ -3893,6 +3894,21 @@ static GF_Filter *gf_filter_pid_resolve_link_internal(GF_FilterPid *pid, GF_Filt
 	gf_mx_v(fsess->links_mx);
 
 	count = gf_list_count(filter_chain);
+	//deferred resolution: the application knows this filter leads to the destination, through filters not loaded yet.
+	//Connect to it only, its output pids will in turn ask for what is missing
+	if (!count && pid->defer_step && !reconfigurable_only_type && (gf_list_find(pid->filter->blacklisted, (void *) pid->defer_step)<0)) {
+		u32 step_bundle = 0;
+		if (gf_filter_pid_caps_match(pid, pid->defer_step, NULL, NULL, &step_bundle, pid->filter->dst_filter, -1)) {
+			//as in any chain, the bundle is given by the cap of the same index
+			gf_list_add(filter_chain, (void *) pid->defer_step);
+			gf_list_add(filter_chain, (void *) &pid->defer_step->caps[step_bundle]);
+			count = 2;
+			is_step = GF_TRUE;
+			//once is enough: the other destinations will be reached from the outputs of this filter
+			if (!min_chain_len) pid->defer_step = NULL;
+			GF_LOG(GF_LOG_INFO, GF_LOG_FILTER, ("No complete chain from pid %s to filter %s, connecting to %s only\n", pid->name, dst->name, ((const GF_FilterRegister *) gf_list_get(filter_chain, 0))->name));
+		}
+	}
 	if (min_chain_len) {
 		*min_chain_len = count;
 	} else if (count==0) {
@@ -4074,7 +4090,7 @@ static GF_Filter *gf_filter_pid_resolve_link_internal(GF_FilterPid *pid, GF_Filt
 
 			//if first filter has multiple possible outputs, don't bother loading the entire chain since it is likely wrong
 			//(eg demuxers, we don't know yet what's in the file)
-			if (!i && (use_step_link || gf_filter_out_caps_solved_by_connection(freg, bundle_idx))) {
+			if (!i && (use_step_link || is_step || gf_filter_out_caps_solved_by_connection(freg, bundle_idx))) {
 				load_first_only = GF_TRUE;
 			} else if (i) {
 				Bool break_chain = GF_FALSE;
@@ -4910,11 +4926,27 @@ static void gf_filter_pid_init_task(GF_FSTask *task)
 	Bool is_fake = GF_FALSE;
 	u32 pid_is_file = 0;
 	const char *filter_id;
+	Bool can_defer = GF_FALSE;
+	Bool encoder_not_reached = GF_FALSE;
+	GF_List *unresolved_dests = NULL;
+	const GF_FilterRegister *defer_step = NULL;
 
 	if (pid->destroyed || pid->removed || pid->filter->finalized || pid->filter->removed) {
+		pid->defer_waiting = GF_FALSE;
 		gf_assert(pid->init_task_pending);
 		safe_int_dec(&pid->init_task_pending);
 		return;
+	}
+	//deferred resolution in progress, see gf_fs_defer_done
+	if (pid->defer_waiting) {
+		if (!filter->session->in_final_flush) {
+			task->requeue_request = GF_TRUE;
+			task->schedule_next_time = gf_sys_clock_high_res() + 5000;
+			return;
+		}
+		//session is ending, nobody will answer
+		pid->defer_waiting = GF_FALSE;
+		pid->defer_exhausted = GF_TRUE;
 	}
 	pid->props_changed_since_connect = GF_FALSE;
 
@@ -4974,6 +5006,13 @@ static void gf_filter_pid_init_task(GF_FSTask *task)
 	linked_dest_filters = gf_list_new();
 	force_link_resolutions = gf_list_new();
 	possible_linked_resolutions = gf_list_new();
+	if (filter->session->on_unresolved && !filter->session->in_final_flush && !is_fake && !pid->defer_exhausted && !pid->not_connected_ok) {
+		can_defer = GF_TRUE;
+		unresolved_dests = gf_list_new();
+		//the filter just found may complete a chain: only connect to it alone if it does not, see below
+		defer_step = pid->defer_step;
+		pid->defer_step = NULL;
+	}
 
 	GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("PID %s:%s init\n", pid->filter->name, pid->name));
 
@@ -5536,6 +5575,10 @@ single_retry:
 
 		if (!cap_matched && is_fake) continue;
 
+		//deferred resolution: an encoder was asked for and no decoder leads to it yet. A sink with a multiplexer accepting the coded
+		//PID would copy the stream, and the PID would never be reported as unresolved
+		if (can_defer && encoder_not_reached && (is_sink || gf_filter_is_sink(filter_dst))) continue;
+
 		//dst filter forces demuxing, pid is file and caps matched, do not test and do not activate link resolution
 		//if can_try_link_resolution is still false at end of pass one, we will insert a reframer
 		if (cap_matched && filter_dst->force_demux && pid_is_file) {
@@ -5690,6 +5733,10 @@ single_retry:
 				if (skipped) {
 					continue;
 				}
+				if (can_defer) {
+					if (gf_list_find(unresolved_dests, filter_dst)<0) gf_list_add(unresolved_dests, filter_dst);
+					if (filter_dst->encoder_codec_id) encoder_not_reached = GF_TRUE;
+				}
 
 				//filter was reassigned (pid is destroyed), return
 				if (reassigned) {
@@ -5711,6 +5758,7 @@ single_retry:
 					gf_assert(pid->init_task_pending);
 					safe_int_dec(&pid->init_task_pending);
 					if (loaded_filters) gf_list_del(loaded_filters);
+					if (unresolved_dests) gf_list_del(unresolved_dests);
 					gf_list_del(linked_dest_filters);
 					gf_list_del(force_link_resolutions);
 					gf_list_del(possible_linked_resolutions);
@@ -5736,6 +5784,7 @@ single_retry:
 							gf_assert(pid->init_task_pending);
 							safe_int_dec(&pid->init_task_pending);
 							if (loaded_filters) gf_list_del(loaded_filters);
+							if (unresolved_dests) gf_list_del(unresolved_dests);
 							gf_list_del(linked_dest_filters);
 							gf_list_del(force_link_resolutions);
 							gf_list_del(possible_linked_resolutions);
@@ -5911,6 +5960,8 @@ single_retry:
 
 	//connection task posted, nothing left to do
 	if (found_dest) {
+		pid->defer_step = NULL;
+		if (unresolved_dests) gf_list_del(unresolved_dests);
 		gf_assert(pid->init_task_pending);
 		safe_int_dec(&pid->init_task_pending);
 		gf_mx_v(filter->session->filters_mx);
@@ -5967,6 +6018,49 @@ single_retry:
 		num_pass = 1;
 		goto restart;
 	}
+
+	//no complete chain to any destination: connect to the filter the application gave, and to it only
+	if (defer_step && !pid->num_destinations) {
+		pid->defer_step = defer_step;
+		defer_step = NULL;
+		goto restart;
+	}
+
+	//nothing registered connects this pid: ask the application for a filter before giving up, or changing the source
+	if (can_defer && gf_list_count(unresolved_dests) && !filter_found_but_pid_excluded && !pid->num_destinations) {
+		GF_FilterSession *fsess = filter->session;
+		Bool do_wait;
+		if (!pid->defer_id) pid->defer_id = ++fsess->last_defer_pid;
+		pid->defer_request = ++fsess->last_defer_request;
+		pid->defer_step = NULL;
+		fsess->unresolved_dests = unresolved_dests;
+		do_wait = fsess->on_unresolved(fsess->on_unresolved_udta, pid, pid->defer_id, pid->defer_request);
+		fsess->unresolved_dests = NULL;
+		if (do_wait) {
+			GF_LOG(GF_LOG_INFO, GF_LOG_FILTER, ("PID %s in filter %s not connected, suspended until a filter is found\n", pid->name, pid->filter->name));
+			pid->defer_waiting = GF_TRUE;
+			gf_list_del(unresolved_dests);
+			gf_list_del(linked_dest_filters);
+			gf_list_del(force_link_resolutions);
+			gf_list_del(possible_linked_resolutions);
+			gf_fs_check_graph_load(fsess, GF_FALSE);
+			gf_mx_v(fsess->filters_mx);
+			//init_task_pending is kept, so that packets are postponed and other filters know connections are pending
+			task->requeue_request = GF_TRUE;
+			task->schedule_next_time = gf_sys_clock_high_res() + 5000;
+			return;
+		}
+		//retry as if resolution was not deferred
+		pid->defer_exhausted = GF_TRUE;
+		can_defer = GF_FALSE;
+		if (encoder_not_reached) goto restart;
+	}
+	if (unresolved_dests) {
+		gf_list_del(unresolved_dests);
+		unresolved_dests = NULL;
+		can_defer = GF_FALSE;
+	}
+
 	if ((num_pass==1) && can_reassign_filter) {
 		if (filter->session->flags & GF_FS_FLAG_NO_REASSIGN) {
 			GF_LOG(GF_LOG_WARNING, GF_LOG_FILTER, ("PID %s in filter %s not connected, source reassignment was possible but is disabled\n", pid->name, pid->filter->name));
