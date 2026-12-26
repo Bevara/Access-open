@@ -233,7 +233,28 @@ static void gf_dm_sess_reset(GF_DownloadSession *sess)
  * Chrome also leaves a read() pending, about once in a hundred files of 16 MB,
  * when the server has sent everything but had not given the length; asking
  * again works. _fetcher_reread does it, and compares the end of what we have:
- * a live stream sends something else and keeps its first connection. */
+ * a live stream sends something else and keeps its first connection.
+ *
+ * _fetcher_pump reads ahead of the session. A read() only resolves once the
+ * session has given the page its turn back, so asking for one block at a time
+ * gave one block per turn of the main loop, every 10 ms: blocks of 1500 bytes,
+ * as a slow network delivers them, came in at 150 kB/s whatever its speed. The
+ * next read() is now asked as soon as a block arrives, and the blocks wait in
+ * _queue; past 4 MB the reading stops until the session has taken some, so that
+ * the connection still slows down with a session that does not follow.
+ * _pending is the reader whose read() has no answer yet: one that failed stays
+ * there, and _fetcher_resume puts another reader in its place.
+ *
+ * Chrome can also end a body early and call it done. The page's own media
+ * element asked for the file first and left the start of it in the cache; Chrome
+ * asks the server for the rest, and a server that compresses the file (GitHub
+ * Pages) sends it whole and compressed instead, which Chrome cannot append: the
+ * response stops where the cache did, without an error. Fewer bytes than
+ * announced is how it shows (_short). The file is then asked again whole,
+ * without the cache, and what we have is skipped; the rest alone would be cut
+ * out of the compressed file. _whole: that was done, the next end is the end -
+ * a length that is the compressed one, when the page may not see
+ * Content-Encoding, can be more than what there is to read. */
 EM_JS(int, fs_fetch_setup, (), {
 	if ((typeof libgpac.gpac_fetch == 'boolean') && !libgpac.gpac_fetch) return 2;
 	if (typeof Module._fetcher_set_header == 'function') return 1;
@@ -248,6 +269,54 @@ EM_JS(int, fs_fetch_setup, (), {
 		Module._del_fetcher = (fetcher) => {
 		  let i = Module._fetchers.indexOf(fetcher);
 		  if (i>=0) Module._fetchers.splice(i, 1);
+		};
+		Module._fetcher_pump = (f) => {
+		  let reader = f._reader;
+		  if (!reader || f._ended || (f._pending === reader) || (f._queued >= 4194304)) return;
+		  f._pending = reader;
+		  reader.read().then( (block) => {
+			// resumed on another connection meanwhile
+			if (f._reader !== reader) return;
+			f._pending = null;
+			if (block.done) {
+			  if (f._total && (f._bytes < f._total) && !f._whole && !f._skip) {
+				f._short = true;
+				f._failed = 'ended early';
+				f._pending = reader;
+				return;
+			  }
+			  f._ended = true;
+			  if (f._state < 2) f._state = 4;
+			  return;
+			}
+			let ab = block.value;
+			if (f._skip) {
+			  let skip = Math.min(f._skip, ab.byteLength);
+			  f._skip -= skip;
+			  ab = ab.subarray(skip);
+			  // what is sent again is not silence
+			  f._read_at = performance.now();
+			}
+			if (ab.byteLength) {
+			  f._resumes = 0;
+			  f._bytes += ab.byteLength;
+			  // a copy, not a view: the block is freed once read. A small block may leave a short tail
+			  if (f._tail) f._tail = ab.slice(-65536);
+			  // 0 or 1: the session has taken all there was. Only a block being read (2) makes others wait
+			  if (f._state < 2) {
+				f._ab = ab;
+				f._block_pos = 0;
+				f._state = 2;
+			  } else {
+				f._queue.push(ab);
+				f._queued += ab.byteLength;
+			  }
+			}
+			Module._fetcher_pump(f);
+		  })
+		  .catch( e => {
+			if (f._reader === reader) f._failed = e;
+		  });
 		};
 		Module._fetcher_reread = async (f) => {
 		  let bytes = f._bytes;
@@ -327,14 +396,18 @@ EM_JS(int, fs_fetch_setup, (), {
 		  let ctrl = new AbortController();
 		  let timer = setTimeout(() => ctrl.abort(), 10000);
 		  let headers = Object.assign({}, request.headers);
-		  headers['range'] = 'bytes=' + from + '-' + (f._first + f._total - 1);
+		  let whole = f._short && !headers['range'];
+		  if (!whole) headers['range'] = 'bytes=' + from + '-' + (f._first + f._total - 1);
 		  let options = Object.assign({}, request, {headers: headers, signal: ctrl.signal, cache: 'no-store'});
 		  fetch(f._url, options).then( (response) => {
 			let length = +response.headers.get('content-length');
 			let date = response.headers.get('last-modified');
 			let range = response.headers.get('content-range');
 			let same = (!date || !f._date || (date == f._date));
-			if (response.status == 206) {
+			if (whole) {
+			  // compressed or not, the length may not be the one we had
+			  if ((response.status != 200) || ((length != f._total) && !(date && f._date))) same = false;
+			} else if (response.status == 206) {
 			  if (length != f._total - bytes) same = false;
 			  if (range && !range.startsWith('bytes ' + from + '-')) same = false;
 			} else if ((response.status != 200) || f._first || (length != f._total)) {
@@ -349,6 +422,10 @@ EM_JS(int, fs_fetch_setup, (), {
 			f._reader = response.body.getReader();
 			f._skip = (response.status == 200) ? bytes : 0;
 			f._failed = null;
+			if (whole) {
+			  f._short = false;
+			  f._whole = true;
+			}
 			f._state = 1;
 			old.abort();
 		  })
@@ -691,6 +768,11 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
   fetcher._error = 0;
   fetcher._reader = null;
   fetcher._total = 0;
+  fetcher._ab = null;
+  fetcher._queue = [];
+  fetcher._queued = 0;
+  fetcher._ended = false;
+  fetcher._pending = null;
   fetch(url, options).then( (response) => {
 	if (response.ok) {
 	  fetcher._state = 1;
@@ -698,6 +780,8 @@ EM_JS(int, dm_fetch_init, (int sess, int _url, int _method, int _headers, int nb
 	  fetcher._reader = response.body.getReader();
 	  fetcher._resumes = 0;
 	  fetcher._skip = 0;
+	  fetcher._short = false;
+	  fetcher._whole = false;
 	  fetcher._failed = null;
 	  // what _fetcher_resume needs: the length still to come, and where it starts in the file
 	  let range = options.headers['range'];
@@ -739,37 +823,11 @@ EM_JS(int, dm_fetch_data, (int sess, int buffer, int buffer_size, int read_size)
   if (f._state==3) return f._error || -12;
   if (f._state==4) return 1;
   if (f._state == 1) {
-	let reader = f._reader;
-	f._state = 0;
+	// nothing received that was not given: _fetcher_resume counts the silence from here
+	f._state = f._ended ? 4 : 0;
 	f._read_at = performance.now();
-	reader.read().then( (block) => {
-		// resumed on another connection meanwhile
-		if (f._reader !== reader) return;
-		if (block.done) {
-			f._state = 4;
-		} else {
-			f._ab = block.value;
-			if (f._skip) {
-				let skip = Math.min(f._skip, f._ab.byteLength);
-				f._skip -= skip;
-				f._ab = f._ab.subarray(skip);
-				if (!f._ab.byteLength) {
-					f._state = 1;
-					return;
-				}
-			}
-			f._resumes = 0;
-			f._bytes += f._ab.byteLength;
-			f._block_pos = 0;
-			f._state = 2;
-			// a copy, not a view: the block is freed once read. A small block may leave a short tail
-			if (f._tail) f._tail = f._ab.slice(-65536);
-		}
-	})
-	.catch( e => {
-		if (f._reader === reader) f._failed = e;
-	});
-	if (f._state==0) return -44;
+	Module._fetcher_pump(f);
+	return f._ended ? 1 : -44;
   }
 
   let avail = f._ab.byteLength - f._block_pos;
@@ -785,7 +843,14 @@ EM_JS(int, dm_fetch_data, (int sess, int buffer, int buffer_size, int read_size)
   if (f._ab.byteLength == f._block_pos) {
 	  f._ab = null;
 	  f._state = 1;
+	  if (f._queue.length) {
+		f._ab = f._queue.shift();
+		f._queued -= f._ab.byteLength;
+		f._block_pos = 0;
+		f._state = 2;
+	  }
   }
+  Module._fetcher_pump(f);
   return 0;
 });
 
